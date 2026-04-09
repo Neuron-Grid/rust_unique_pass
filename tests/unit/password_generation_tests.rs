@@ -1,5 +1,5 @@
 use super::*;
-use rand::RngCore;
+use rand::Rng;
 use std::cell::Cell;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
@@ -12,7 +12,7 @@ struct DeterministicOutcome {
     bytes_consumed: usize,
 }
 
-struct DeterministicByteStream<'a, R: RngCore> {
+struct DeterministicByteStream<'a, R: Rng> {
     rng: &'a mut R,
     cache: Zeroizing<[u8; TEST_STREAM_BLOCK_SIZE]>,
     cursor: usize,
@@ -20,7 +20,7 @@ struct DeterministicByteStream<'a, R: RngCore> {
     bytes_consumed: usize,
 }
 
-impl<'a, R: RngCore> DeterministicByteStream<'a, R> {
+impl<'a, R: Rng> DeterministicByteStream<'a, R> {
     fn new(rng: &'a mut R) -> Self {
         Self {
             rng,
@@ -36,7 +36,7 @@ impl<'a, R: RngCore> DeterministicByteStream<'a, R> {
     }
 }
 
-impl<R: RngCore> ByteStream for DeterministicByteStream<'_, R> {
+impl<R: Rng> ByteStream for DeterministicByteStream<'_, R> {
     fn fill_next_block(&mut self) -> Result<()> {
         self.rng.fill_bytes(self.cache.as_mut());
         self.cursor = 0;
@@ -63,7 +63,7 @@ impl<R: RngCore> ByteStream for DeterministicByteStream<'_, R> {
     }
 }
 
-impl<R: RngCore> Drop for DeterministicByteStream<'_, R> {
+impl<R: Rng> Drop for DeterministicByteStream<'_, R> {
     fn drop(&mut self) {
         self.cache.as_mut().zeroize();
         self.cursor = 0;
@@ -124,7 +124,7 @@ impl PasswordStrengthEvaluator for SequenceEvaluator {
 }
 
 fn run_strength_search_with_clock(
-    rng: &mut impl RngCore,
+    rng: &mut impl Rng,
     clock: &impl Clock,
     evaluator: &dyn PasswordStrengthEvaluator,
     timeout_ms: u64,
@@ -153,7 +153,7 @@ fn run_strength_search_with_clock(
 }
 
 fn assemble_random_password_with_rng(
-    rng: &mut impl RngCore,
+    rng: &mut impl Rng,
     all_vec: &[char],
     len: usize,
     req: &[Vec<char>],

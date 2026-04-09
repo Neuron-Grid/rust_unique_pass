@@ -1,4 +1,4 @@
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rust_unique_pass::{ByteStream, Result};
 use zeroize::{Zeroize, Zeroizing};
