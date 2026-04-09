@@ -13,6 +13,23 @@ fn test_secure_string_creation() -> TestResult<()> {
     Ok(())
 }
 
+// Fix 6 関連: SecureString::try_as_str() で UTF-8 参照が安定して取得でき、
+// 内容が入力と一致することを確認する。本番経路では FlowReport.password から
+// 同じ try_as_str() を通って CLI 出力に繋がるため、その経路の健全性も担保する。
+#[test]
+fn test_secure_string_try_as_str_roundtrip() -> TestResult<()> {
+    let original = "Rupass-Fix6-Test-01!";
+    let secure = SecureString::new(original).map_err(|e| format!("secure string failed: {e:?}"))?;
+
+    let borrowed = secure
+        .try_as_str()
+        .map_err(|e| format!("try_as_str failed: {e:?}"))?;
+    assert_eq!(borrowed, original);
+    assert_eq!(secure.len(), original.len());
+    assert!(!secure.is_empty());
+    Ok(())
+}
+
 #[test]
 fn test_memory_protection() {
     let mut data = vec![1u8, 2, 3, 4, 5];

@@ -14,6 +14,7 @@ limitations under the License. */
 
 use crate::core::app_errors::{GenerationError, Result};
 use crate::crypto::global_rng::ByteStream;
+use crate::crypto::secure_memory::SecureString;
 use crate::crypto::zxcvbn_wrapper::zxcvbn_entropy_score;
 use crate::password::password_length::{validate_password_byte_length, validate_password_length};
 use std::time::{Duration, Instant};
@@ -94,8 +95,12 @@ pub(crate) fn validate_charset_feasibility(
 }
 
 /// 時間予算による生成結果
+///
+/// 生成ループ終端で確定したパスワードは [`SecureString`] に格納される。
+/// 生成途中の中間バッファは性能上の理由から `Zeroizing<String>` のまま保持し、
+/// ベスト候補確定の瞬間にのみセキュアメモリへコピーされる。
 pub(crate) struct GenerationOutcome {
-    pub password: Zeroizing<String>,
+    pub password: SecureString,
     pub score: u8,
     pub entropy_bits: f64,
     pub reached_target: bool,
@@ -297,8 +302,14 @@ fn produce_password_within_time_sync_with_sampler_and_clock<S: ByteStream, C: Cl
 
             if let Some(scored) = scored {
                 if scored.score >= config.min_score {
+                    // ベスト候補が確定した瞬間に SecureString へコピーする。
+                    // 失敗時は中間バッファの内容を漏らさないよう、
+                    // エラー詳細を握り潰して GenerationFailed に統一する。
+                    let secured = SecureString::new(candidate.as_str())
+                        .map_err(|_| GenerationError::GenerationFailed)?;
+                    drop(candidate);
                     return Ok(GenerationOutcome {
-                        password: candidate,
+                        password: secured,
                         score: scored.score,
                         entropy_bits: scored.entropy_bits,
                         reached_target: true,
@@ -321,8 +332,13 @@ fn produce_password_within_time_sync_with_sampler_and_clock<S: ByteStream, C: Cl
         if config.strict && best.score < config.min_score {
             return Err(GenerationError::StrictTargetUnmet);
         }
+        // ベスト候補を SecureString へ移送する。
+        // 中間バッファ `pwd` はこの関数の戻り値には含まれず、drop 時にゼロ化される。
+        let secured =
+            SecureString::new(pwd.as_str()).map_err(|_| GenerationError::GenerationFailed)?;
+        drop(pwd);
         return Ok(GenerationOutcome {
-            password: pwd,
+            password: secured,
             score: best.score,
             entropy_bits: best.entropy_bits,
             reached_target: false,

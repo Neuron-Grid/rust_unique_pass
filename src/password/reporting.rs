@@ -14,13 +14,16 @@ limitations under the License. */
 
 use crate::cli::RupassArgs;
 use crate::core::utils::fallback_translation;
+use crate::crypto::secure_memory::SecureString;
 use fluent::{FluentArgs, FluentBundle, FluentResource};
 use std::fmt;
-use zeroize::Zeroizing;
 
 /// パスワード生成結果レポート
+///
+/// `password` フィールドは [`SecureString`] で保持され、ロック済みの
+/// セキュアメモリ上に置かれる。drop 時には自動的にゼロ化される。
 pub struct FlowReport {
-    pub password: Zeroizing<String>,
+    pub password: SecureString,
     pub header: Option<String>,
     pub strength_line: Option<String>,
     pub warnings: Vec<Warning>,

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Security
+- **Final password flow now stores secrets in `SecureString`**:
+  The generated password is now promoted into locked secure memory at the end
+  of the time-budgeted generation loop and remains in `SecureString` through
+  `GenerationOutcome`, `FlowReport`, and CLI rendering. The transient search
+  candidates still use `Zeroizing<String>` for performance, but the selected
+  final password no longer stays in a plain `String` wrapper on the main flow.
+- **CLI rendering now uses defensive UTF-8 extraction for passwords**:
+  `build_report_output` no longer assumes direct `&str` access from the stored
+  password. It now calls `SecureString::try_as_str()` and maps an unexpected
+  UTF-8 failure to `GenerationError::GenerationFailed`, keeping the output path
+  explicit and fail-closed.
 - **Unified `--symbols-set` validation across CLI and interactive paths**:
   The interactive special-character prompt (`ask_special_chars`) now reuses
   the same `parse_symbols_set` validator as the `--symbols-set` CLI flag.

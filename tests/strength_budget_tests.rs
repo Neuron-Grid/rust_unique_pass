@@ -208,7 +208,7 @@ async fn quiet_output_is_password_only() -> TestResult<()> {
     assert!(report.header.is_none());
     assert!(report.strength_line.is_none());
     assert!(report.warnings.is_empty());
-    assert!(!report.password.as_str().is_empty());
+    assert!(!report.password.is_empty());
     Ok(())
 }
 
