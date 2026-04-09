@@ -12,9 +12,15 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License. */
 
-use crate::core::app_errors::Result;
+use crate::core::app_errors::{GenerationError, Result};
 use async_trait::async_trait;
-use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{self, AsyncReadExt, AsyncWriteExt, BufReader};
+
+/// # Overview
+/// 対話プロンプトで 1 行として受け付ける入力の最大バイト数。
+/// UTF-8 最大 4 バイト × 概ね 256 文字分を想定した上限値で、
+/// 異常に長い入力によるメモリ消費や DoS の緩和を目的とする。
+const MAX_PROMPT_INPUT_BYTES: usize = 1024;
 
 /// # Overview
 /// ユーザーとの入出力を抽象化するためのトレイト。
@@ -100,9 +106,52 @@ impl UserInterface for StdioInterface {
         stdout.write_all(b"\n").await?;
         stdout.flush().await?;
 
-        let mut line = String::new();
-        self.reader.read_line(&mut line).await?;
-        let line = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+        // 1 バイトずつ読み取り、行長上限を厳密に適用しつつ EOF も検知する。
+        // tokio の `read_line` は EOF でも `Ok(0)` と空文字列を返すため、
+        // 呼び出し側からは正常入力と区別できず無限ループの原因になりうる。
+        // ここでは受領バイト数を直接追跡することで EOF を明確に検出する。
+        let mut buf: Vec<u8> = Vec::with_capacity(64);
+        let mut got_any_byte = false;
+        loop {
+            let mut byte = [0u8; 1];
+            let n = self.reader.read(&mut byte).await?;
+            if n == 0 {
+                // stdin が EOF に到達した。まだ 1 バイトも読んでいなければ
+                // 入力失敗として扱い、呼び出し元のリトライロジックに委ねる。
+                if !got_any_byte {
+                    return Err(GenerationError::InputFailure("stdin reached EOF".into()));
+                }
+                // 途中まで読んだバイトは改行なしで終わったので、そのまま採用する。
+                break;
+            }
+            got_any_byte = true;
+            let b = byte[0];
+            if b == b'\n' {
+                break;
+            }
+            if buf.len() >= MAX_PROMPT_INPUT_BYTES {
+                // 上限到達。次のプロンプトが汚染されないよう、
+                // 改行または EOF まで 1 バイトずつ読み捨ててから入力失敗として返す。
+                loop {
+                    let mut discard = [0u8; 1];
+                    let m = self.reader.read(&mut discard).await?;
+                    if m == 0 || discard[0] == b'\n' {
+                        break;
+                    }
+                }
+                return Err(GenerationError::InputFailure(
+                    "prompt input exceeded maximum allowed length".into(),
+                ));
+            }
+            buf.push(b);
+        }
+        // 末尾の CR(CRLF 改行対策)を取り除く。
+        if buf.last().copied() == Some(b'\r') {
+            buf.pop();
+        }
+        let line = String::from_utf8(buf).map_err(|e| {
+            GenerationError::InputFailure(format!("stdin contained invalid UTF-8: {e}"))
+        })?;
         Ok(line)
     }
 
