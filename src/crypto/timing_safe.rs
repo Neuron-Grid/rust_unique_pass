@@ -23,7 +23,7 @@ limitations under the License. */
 /// - subtleクレート等の業界標準技術を活用
 ///
 use crate::core::app_errors::{GenerationError, Result};
-use rand::{CryptoRng, RngCore, TryRngCore};
+use rand::{CryptoRng, Rng};
 use subtle::{Choice, ConstantTimeEq};
 
 /// タイミング攻撃対策を施したセキュア操作
@@ -136,7 +136,7 @@ impl TimingSafeOps {
     /// RNGが失敗した場合はエラーを返します。
     pub fn secure_random_index<R>(rng: &mut R, max: usize) -> Result<usize>
     where
-        R: RngCore + CryptoRng + ?Sized,
+        R: Rng + CryptoRng + ?Sized,
     {
         if max == 0 {
             return Ok(0);
@@ -178,7 +178,7 @@ impl TimingSafeOps {
 
     fn next_random_usize<R>(rng: &mut R) -> Result<usize>
     where
-        R: RngCore + CryptoRng + ?Sized,
+        R: Rng + CryptoRng + ?Sized,
     {
         const USIZE_BYTES: usize = std::mem::size_of::<usize>();
         let mut bytes = [0u8; USIZE_BYTES];
@@ -220,7 +220,7 @@ impl TimingSafeOps {
     /// - 定時間性は近似であり、必要に応じて一様性を優先
     pub fn secure_shuffle<T, R>(items: &mut [T], rng: &mut R) -> Result<()>
     where
-        R: RngCore + CryptoRng + ?Sized,
+        R: Rng + CryptoRng + ?Sized,
     {
         let len = items.len();
 

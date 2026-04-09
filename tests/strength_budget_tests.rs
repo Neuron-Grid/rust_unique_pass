@@ -94,7 +94,7 @@ fn produce_with(
     rng: &mut ChaCha8Rng,
     max_attempts: u64,
 ) -> TestResult<Option<(String, u8, f64, bool)>> {
-    use rand::RngCore;
+    use rand::Rng;
     let mut attempts = 0;
     let mut best_pwd: Option<String> = None;
     let mut best_score = 0u8;
