@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Security
+- **Unified `--symbols-set` validation across CLI and interactive paths**:
+  The interactive special-character prompt (`ask_special_chars`) now reuses
+  the same `parse_symbols_set` validator as the `--symbols-set` CLI flag.
+  Previously the interactive path bypassed the 128-char / 256-byte DoS
+  hard caps, allowing a user (or an automated stdin feeder) to supply an
+  arbitrarily large custom symbols set through prompts. Failures from the
+  shared validator are mapped to `GenerationError::InvalidCharset`
+  (exit code `2`).
+- **Control character rejection in `--symbols-set`**: `parse_symbols_set`
+  now rejects any input containing `char::is_control()` code points, which
+  covers C0/C1 control characters (LF, CR, TAB, ESC, BEL, NUL, etc.) and
+  ANSI escape sequences. This prevents terminal-injection style payloads
+  from being embedded in generated passwords via a crafted symbols set.
+  Normal punctuation, ASCII space, and printable multi-byte characters
+  (for example `∞`, `€`) continue to be accepted. The check is applied
+  uniformly on the CLI argument path, the interactive path, and therefore
+  on the final output.
+
 ## [0.11.0]
 
 ### Security
