@@ -261,6 +261,13 @@ pub struct SecureString {
 
 impl SecureString {
     /// 通常の文字列からセキュア文字列を作成
+    ///
+    /// # Notes
+    /// 注意: 入力の `&str` はコピーされるだけで、呼び出し側のバッファは
+    /// ゼロ化されません。機密データを渡す場合は、呼び出し側で
+    /// `Zeroizing<String>` などを使い、この関数呼び出しの直後に drop するよう
+    /// スコープを最小化してください。内部のコピー先バッファは `SecureMemory`
+    /// によってロック済みかつ drop 時に自動的にゼロ化されます。
     pub fn new(s: &str) -> CryptoResult<Self> {
         let bytes = s.as_bytes();
         let mut memory = SecureMemory::new(bytes.len())?;

@@ -121,19 +121,32 @@ fn handle_generation_error(
 
 /// # Overview
 /// レポートから CLI 出力内容を組み立てます。
+///
+/// # Errors
+/// `report.password` の UTF-8 バリデーションに失敗した場合、
+/// [`GenerationError::GenerationFailed`] を返します。通常この経路は
+/// 到達しませんが、`SecureString` の内部バッファが破損した場合の
+/// 防御的な経路として `try_as_str` のエラーを伝播します。
 pub fn build_report_output<'a>(
     report: &'a FlowReport,
     args: &RupassArgs,
     bundle: &FluentBundle<FluentResource>,
-) -> ReportOutput<'a> {
+) -> crate::core::app_errors::Result<ReportOutput<'a>> {
+    // SecureString から UTF-8 参照を取得する。失敗時は内容を漏らさないため、
+    // 生のエラー情報は握り潰し GenerationFailed に統一する。
+    let password_str = report
+        .password
+        .try_as_str()
+        .map_err(|_| GenerationError::GenerationFailed)?;
+
     let mut stdout: Vec<&'a str> = Vec::new();
     if args.quiet {
-        stdout.push(report.password.as_str());
+        stdout.push(password_str);
     } else {
         if let Some(header) = report.header.as_deref() {
             stdout.push(header);
         }
-        stdout.push(report.password.as_str());
+        stdout.push(password_str);
         if report.show_blank_line {
             stdout.push("");
         }
@@ -148,7 +161,7 @@ pub fn build_report_output<'a>(
         .map(|warning| warning.to_message(bundle))
         .collect();
 
-    ReportOutput { stdout, stderr }
+    Ok(ReportOutput { stdout, stderr })
 }
 
 /// # Overview
@@ -159,7 +172,7 @@ async fn render_report(
     args: &RupassArgs,
     bundle: &FluentBundle<FluentResource>,
 ) -> crate::core::app_errors::Result<()> {
-    let output = build_report_output(report, args, bundle);
+    let output = build_report_output(report, args, bundle)?;
     for line in output.stdout {
         ui.print(line).await?;
     }

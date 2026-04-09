@@ -45,8 +45,10 @@ use fluent::{FluentBundle, FluentResource};
 /// [`GenerationError`] を含む [`Result`] を返します。
 ///
 /// # Notes
-/// 生成されたパスワードは [`Zeroizing<String>`] でラップされ、スコープを離れる際に自動的にゼロクリアされます。
-/// 出力文字列は [`FlowReport`] として返却され、表示は呼び出し元で行います。
+/// 生成されたパスワードは [`crate::crypto::SecureString`] に格納され、
+/// ロック済みセキュアメモリ上で保持されます。スコープを離れる際に
+/// 自動的にゼロ化されます。出力文字列は [`FlowReport`] として返却され、
+/// 表示は呼び出し元で行います。
 // パスワード生成フローのエントリポイント
 pub async fn generate_password_flow(
     ui: &mut dyn UserInterface,

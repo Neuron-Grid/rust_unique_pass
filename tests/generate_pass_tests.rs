@@ -79,8 +79,12 @@ fn test_rng(seed: u8) -> DeterministicByteStream {
 
 // Helper
 // 生成されたパスワード行を取り出す
-fn password_from(report: &FlowReport) -> &str {
-    report.password.as_str()
+// SecureString からの UTF-8 参照取得に失敗した場合は TestResult のエラーに変換する
+fn password_from(report: &FlowReport) -> TestResult<&str> {
+    report
+        .password
+        .try_as_str()
+        .map_err(|e| format!("secure string not valid utf-8: {e:?}"))
 }
 // Tests
 #[tokio::test(flavor = "current_thread")]
@@ -115,7 +119,7 @@ async fn normal_flow() -> TestResult<()> {
         .await
         .map_err(|e| format!("generation failed: {e:?}"))?;
 
-    let pwd = password_from(&report);
+    let pwd = password_from(&report)?;
     assert_eq!(pwd.len(), 15);
     assert_eq!(report.header.as_deref(), Some("Password Generation Result"));
     Ok(())
@@ -272,7 +276,7 @@ async fn custom_symbols() -> TestResult<()> {
         .await
         .map_err(|e| format!("generation failed: {e:?}"))?;
 
-    let pwd = password_from(&report);
+    let pwd = password_from(&report)?;
     assert_eq!(pwd.len(), 15);
     assert!(pwd.chars().any(|c| "!?@#$%^&*()".contains(c)));
     Ok(())
@@ -306,7 +310,7 @@ async fn custom_symbols_via_option() -> TestResult<()> {
     let report = generate_password_flow(&mut ui, &bundle, &args, &mut rng)
         .await
         .map_err(|e| format!("generation failed: {e:?}"))?;
-    let pwd = password_from(&report);
+    let pwd = password_from(&report)?;
     assert!(pwd.chars().any(|c| "[]{}".contains(c)));
     Ok(())
 }
@@ -341,7 +345,55 @@ async fn negative_flags_skip_prompts() -> TestResult<()> {
         .await
         .map_err(|e| format!("generation failed: {e:?}"))?;
     assert_eq!(report.header.as_deref(), Some("Password Generation Result"));
-    let pwd = password_from(&report);
+    let pwd = password_from(&report)?;
     assert_eq!(pwd.len(), 16);
+    Ok(())
+}
+
+// Fix 6 関連: FlowReport.password は SecureString で保持されており、
+// `try_as_str()` から有効な UTF-8 参照が取り出せ、`len()` / `is_empty()` が
+// 期待通りに反応することを検証する。
+#[tokio::test(flavor = "current_thread")]
+async fn flow_report_password_is_secure_string() -> TestResult<()> {
+    let args = RupassArgs {
+        language: None,
+        password_length: Some(15),
+        all: false,
+        no_prompt: false,
+        numbers: true,
+        no_numbers: false,
+        uppercase: true,
+        no_uppercase: false,
+        lowercase: true,
+        no_lowercase: false,
+        symbols: true,
+        no_symbols: false,
+        symbols_set: None,
+        timeout_ms: 150,
+        // タイムアウト内に 4 到達が難しくてもテストが成立するよう閾値を下げる
+        min_score: 1,
+        strict: false,
+        show_strength: false,
+        quiet: false,
+    };
+
+    let mut ui = MockUI::default();
+    let mut rng = test_rng(0x31);
+    let bundle = mock_bundle()?;
+    let report = generate_password_flow(&mut ui, &bundle, &args, &mut rng)
+        .await
+        .map_err(|e| format!("generation failed: {e:?}"))?;
+
+    // SecureString から try_as_str() で UTF-8 参照を取り出せるか
+    let pwd = report
+        .password
+        .try_as_str()
+        .map_err(|e| format!("try_as_str failed: {e:?}"))?;
+    assert_eq!(pwd.chars().count(), 15);
+
+    // SecureString の len() と is_empty() が正しく反応するか
+    assert!(!report.password.is_empty());
+    assert_eq!(report.password.len(), pwd.len());
+
     Ok(())
 }

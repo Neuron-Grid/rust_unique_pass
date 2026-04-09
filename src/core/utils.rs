@@ -62,7 +62,8 @@ pub fn fallback_translation(
 /// * `H`: エラーハンドラクロージャの型。
 ///
 /// # Errors
-/// 連続した入力読み取りエラーが最大再試行回数(10回)を超えた場合にエラーを返します。
+/// 連続した入力読み取りエラー、または連続した parse 失敗が
+/// 最大再試行回数(それぞれ10回)を超えた場合にエラーを返します。
 #[doc(alias = "prompt")]
 #[doc(alias = "input loop")]
 pub async fn prompt_loop<T, E, F, H>(
@@ -76,22 +77,26 @@ where
     H: for<'a> FnMut(&'a mut dyn UserInterface, &'a E) -> LocalBoxFuture<'a, ()>,
     E: fmt::Display + 'static,
 {
+    // 入出力の連続失敗に対するガード値。
     const MAX_INPUT_FAILURES: usize = 10;
+    // parse の連続失敗に対するガード値。`UserInterface` 実装が EOF 等で
+    // 空文字を無限に返し続ける場合でも、有限時間で脱出するための防御深化。
+    const MAX_PARSE_FAILURES: usize = 10;
     let mut state = PromptState::new();
 
     loop {
         let input = match ui.prompt(prompt).await {
             Ok(s) => {
-                state.reset();
+                state.reset_input_failures();
                 s
             }
             Err(e) => {
-                state.register_failure();
+                state.register_input_failure();
                 let retry_msg = state.retry_message(MAX_INPUT_FAILURES, &e);
 
                 if let Err(_e) = ui.print(&retry_msg).await {}
 
-                if state.reached_limit(MAX_INPUT_FAILURES) {
+                if state.input_reached_limit(MAX_INPUT_FAILURES) {
                     return Err(state.input_failure_error(MAX_INPUT_FAILURES, &e));
                 }
                 continue;
@@ -100,43 +105,67 @@ where
 
         match parse_fn(&input) {
             Ok(v) => break Ok(v),
-            Err(e) => on_err(ui, &e).await,
+            Err(e) => {
+                on_err(ui, &e).await;
+                state.register_parse_failure();
+                if state.parse_reached_limit(MAX_PARSE_FAILURES) {
+                    return Err(state.parse_failure_error(MAX_PARSE_FAILURES, &e));
+                }
+            }
         }
     }
 }
 
-/// 入力失敗の状態を保持する
+/// 入力失敗・parse 失敗の状態を保持する
 struct PromptState {
-    failures: usize,
+    input_failures: usize,
+    parse_failures: usize,
 }
 
 impl PromptState {
     fn new() -> Self {
-        Self { failures: 0 }
+        Self {
+            input_failures: 0,
+            parse_failures: 0,
+        }
     }
 
-    fn reset(&mut self) {
-        self.failures = 0;
+    fn reset_input_failures(&mut self) {
+        self.input_failures = 0;
     }
 
-    fn register_failure(&mut self) {
-        self.failures = self.failures.saturating_add(1);
+    fn register_input_failure(&mut self) {
+        self.input_failures = self.input_failures.saturating_add(1);
     }
 
-    fn reached_limit(&self, max_limit: usize) -> bool {
-        self.failures >= max_limit
+    fn register_parse_failure(&mut self) {
+        self.parse_failures = self.parse_failures.saturating_add(1);
+    }
+
+    fn input_reached_limit(&self, max_limit: usize) -> bool {
+        self.input_failures >= max_limit
+    }
+
+    fn parse_reached_limit(&self, max_limit: usize) -> bool {
+        self.parse_failures >= max_limit
     }
 
     fn retry_message(&self, max_limit: usize, err: &dyn fmt::Display) -> String {
         format!(
             "Failed to read input (attempt {}/{max_limit}): {err}",
-            self.failures
+            self.input_failures
         )
     }
 
     fn input_failure_error(&self, max_limit: usize, err: &dyn fmt::Display) -> GenerationError {
         GenerationError::InputFailure(format!(
             "Consecutive input errors exceeded maximum attempts ({max_limit}). Last error: {err}"
+        ))
+    }
+
+    fn parse_failure_error(&self, max_limit: usize, err: &dyn fmt::Display) -> GenerationError {
+        GenerationError::InputFailure(format!(
+            "Consecutive parse failures exceeded maximum attempts ({max_limit}). Last error: {err}"
         ))
     }
 }

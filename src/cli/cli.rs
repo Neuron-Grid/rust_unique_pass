@@ -19,9 +19,12 @@ pub const SYMBOLS_SET_MAX_BYTES: usize = 256;
 /// - 空文字列は拒否する (既存の `NonEmptyStringValueParser` 相当)。
 /// - 文字数が [`SYMBOLS_SET_MAX_CHARS`] を超える場合は拒否する。
 /// - バイト長が [`SYMBOLS_SET_MAX_BYTES`] を超える場合は拒否する。
+/// - 制御文字 (C0/C1, LF/CR/TAB/ESC/BEL/NUL など) を含む場合は拒否する。
 ///
 /// 上限はパスワード強度由来ではなく DoS 防御目的のハードキャップである。
-fn parse_symbols_set(raw: &str) -> std::result::Result<String, String> {
+/// この関数は CLI 引数経路と対話経路の双方から呼び出され、
+/// 単一の真実の源泉として検証ロジックを共有する。
+pub(crate) fn parse_symbols_set(raw: &str) -> std::result::Result<String, String> {
     if raw.is_empty() {
         return Err("symbols-set must not be empty".to_string());
     }
@@ -37,6 +40,15 @@ fn parse_symbols_set(raw: &str) -> std::result::Result<String, String> {
             "symbols-set byte length {} exceeds hard cap {} (CLI DoS guard)",
             raw.len(),
             SYMBOLS_SET_MAX_BYTES
+        ));
+    }
+    // 制御文字 (ANSI エスケープシーケンス等を含む) を拒否する。
+    // `char::is_control()` は C0/C1 制御文字 (LF/CR/TAB/ESC/BEL/NUL 等) を
+    // 一括で検出し、通常の記号・スペース・多国語印字可能文字は通過させる。
+    if let Some((pos, c)) = raw.char_indices().find(|(_, c)| c.is_control()) {
+        return Err(format!(
+            "symbols-set contains control character at byte {} (code point U+{:04X})",
+            pos, c as u32
         ));
     }
     Ok(raw.to_string())

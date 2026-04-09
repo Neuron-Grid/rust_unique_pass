@@ -300,7 +300,9 @@ async fn ask_special_chars(
             ui.print(&fallback_msg).await?;
             Ok(DEFAULT_SPECIAL_CHARS.to_owned())
         } else {
-            Ok(inp)
+            // CLI 引数経路と同一の検証ロジックを通過させる。
+            // 文字数/バイト長/制御文字の各ハードキャップがここでも適用される。
+            crate::cli::parse_symbols_set(&inp).map_err(GenerationError::InvalidCharset)
         }
     } else {
         Ok(DEFAULT_SPECIAL_CHARS.to_owned())

@@ -1,6 +1,9 @@
 #[path = "cli.rs"]
 mod cli_items;
 pub use cli_items::*;
+// `parse_symbols_set` は CLI 引数経路と対話経路の双方で
+// 同一の検証ロジックを共有するために crate 内部へ再エクスポートする。
+pub(crate) use cli_items::parse_symbols_set;
 
 pub mod user_interface;
 pub use user_interface::*;
