@@ -22,6 +22,19 @@ All notable changes to this project will be documented in this file.
   (for example `∞`, `€`) continue to be accepted. The check is applied
   uniformly on the CLI argument path, the interactive path, and therefore
   on the final output.
+- **Hardened `deny.toml` supply-chain guards**:
+  - `[advisories]` now pins `version = 2` (cargo-deny schema v2, which
+    makes `vulnerability` and `unsound` default to `deny`) and sets
+    `yanked = "deny"` explicitly, so any dependency that is yanked from
+    the registry fails the build.
+  - `[bans]` promotes `wildcards` from `allow` to `deny`, preventing any
+    future `version = "*"` requirement from sneaking into `Cargo.toml`.
+  - `[sources]` promotes `unknown-registry` and `unknown-git` from `warn`
+    to `deny`, so an unapproved registry or git source can no longer be
+    introduced silently. `allow-registry` continues to permit only
+    `crates.io`, and `allow-git` remains empty. Verified with
+    `cargo deny check advisories licenses bans sources` (cargo-deny
+    0.19.0): 0 errors, 0 warnings.
 
 ## [0.11.0]
 
