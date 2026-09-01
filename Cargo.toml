@@ -13,22 +13,22 @@ keywords = ["passwords", "generate", "rupass", "cli", "commandline"]
 categories = ["command-line-utilities"]
 
 [dependencies]
-thiserror = "2.0.18"
-clap = { version = "4.6.0", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+thiserror = "2.0.20"
+clap = { version = "4.6.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 fluent = "0.17.0"
-rand = "0.10.0"
-rust-embed = { version = "8.11.0", features = ["include-exclude"] }
+rand = "0.10.2"
+rust-embed = { version = "8.12.0", features = ["include-exclude"] }
 unic-langid = "0.9.6"
-zxcvbn = "3.1.0"
-tokio = { version = "1.51.1", features = ["rt", "macros", "io-util", "io-std", "sync", "time"] }
-async-trait = "0.1.89"
-futures = { version = "0.3.32", default-features = false, features = ["alloc"] }
-zeroize = "1.8.2"
-zeroize_derive = { version = "1.4.3", optional = true }
-getrandom = "0.4.2"
+zxcvbn = "3.1.1"
+tokio = { version = "1.53.1", features = ["rt", "macros", "io-util", "io-std", "sync", "time"] }
+async-trait = "0.1.92"
+futures = { version = "0.3.34", default-features = false, features = ["alloc"] }
+zeroize = "1.9.0"
+zeroize_derive = { version = "1.5.0", optional = true }
+getrandom = "0.4.3"
 subtle = "2.6.1"
 num_cpus = "1.17.0"
-libc = "0.2.184"
+libc = "0.2.189"
 windows-sys = "0.61.2"
 
 [dev-dependencies]
