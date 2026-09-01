@@ -115,7 +115,9 @@ async fn resolve_special_characters(
     match mode {
         SpecialCharsMode::Skip => Ok(String::new()),
         SpecialCharsMode::UseDefault => Ok(DEFAULT_SPECIAL_CHARS.to_owned()),
-        SpecialCharsMode::UseCustom(custom) => Ok(custom.to_owned()),
+        SpecialCharsMode::UseCustom(custom) => {
+            crate::cli::parse_symbols_set(custom).map_err(GenerationError::InvalidCharset)
+        }
         SpecialCharsMode::AskUser => prompt_special_characters(ui, bundle).await,
     }
 }

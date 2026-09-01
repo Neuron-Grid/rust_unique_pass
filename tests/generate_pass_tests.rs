@@ -284,7 +284,7 @@ async fn custom_symbols() -> TestResult<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn custom_symbols_via_option() -> TestResult<()> {
-    let args = RupassArgs {
+    let mut args = RupassArgs {
         language: None,
         password_length: Some(16),
         numbers: true,
@@ -307,6 +307,17 @@ async fn custom_symbols_via_option() -> TestResult<()> {
     let mut ui = MockUI::default();
     let mut rng = test_rng(0x16);
     let bundle = mock_bundle()?;
+
+    for invalid in ["\x1b[31;1m".to_string(), "a".repeat(129)] {
+        args.symbols_set = Some(invalid);
+        match generate_password_flow(&mut ui, &bundle, &args, &mut rng).await {
+            Err(GenerationError::InvalidCharset(_)) => {}
+            Err(err) => return Err(format!("unexpected validation error: {err:?}")),
+            Ok(_) => return Err("public generation API accepted invalid symbols-set".to_string()),
+        }
+    }
+
+    args.symbols_set = Some("[]{}".to_string());
     let report = generate_password_flow(&mut ui, &bundle, &args, &mut rng)
         .await
         .map_err(|e| format!("generation failed: {e:?}"))?;

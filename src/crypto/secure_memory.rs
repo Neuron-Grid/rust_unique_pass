@@ -164,6 +164,7 @@ impl MemoryProtectionStatus {
 /// ゼロ化とプラットフォーム保護を自動的に行うセキュアなメモリ管理を提供します。
 pub struct SecureMemory {
     data: Vec<u8>,
+    locked: bool,
     protection: MemoryProtectionStatus,
 }
 
@@ -201,6 +202,7 @@ impl SecureMemory {
 
         Ok(Self {
             data,
+            locked: true,
             protection: MemoryProtectionStatus {
                 additional_protection_error,
             },
@@ -237,18 +239,31 @@ impl SecureMemory {
         &self.protection
     }
 
+    /// ロック済み領域を維持したまま内容をゼロ化
+    fn zeroize_contents(&mut self) {
+        self.data.as_mut_slice().zeroize();
+    }
+
     /// 明示的にメモリロック解除を試みる
     pub fn try_unlock(&mut self) -> CryptoResult<()> {
+        if !self.locked {
+            return Ok(());
+        }
+
         MemoryProtector::unlock_memory(&mut self.data)
-            .map_err(|e| CryptoError::MemoryError(format!("Memory unlock failed: {e}")))
+            .map_err(|e| CryptoError::MemoryError(format!("Memory unlock failed: {e}")))?;
+        self.locked = false;
+        Ok(())
     }
 }
 
 impl Drop for SecureMemory {
     fn drop(&mut self) {
-        self.data.zeroize();
+        self.zeroize_contents();
 
-        let _ = MemoryProtector::unlock_memory(&mut self.data);
+        if self.locked {
+            let _ = MemoryProtector::unlock_memory(&mut self.data);
+        }
     }
 }
 
@@ -378,3 +393,7 @@ impl MemoryProtection {
         result.unwrap_u8() == 1
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/secure_memory_tests.rs"]
+mod secure_memory_tests;
