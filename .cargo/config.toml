@@ -1,0 +1,4 @@
+# Older Cargo versions reject trim-paths in a dependency's manifest.
+[profile.release]
+# The object scope alone leaves workspace paths in rlib metadata.
+trim-paths = "all"

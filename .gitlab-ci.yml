@@ -1,26 +1,31 @@
 default:
-  image: "rust:latest"
-  before_script:
-    - echo "Start execution of before_script"
-    - rustup self update
-    - rustup update stable
+  image: "rust:1.101.0"
 
 stages:
   - test
   - deploy
 
-variables:
-  CARGO_REGISTRY_TOKEN: $CARTIS_API_KEY
-
 test-job:
   stage: test
   script:
-    - echo "Start execution of test-job"
-    - cargo check
-    - cargo test
-    - cargo publish --dry-run
+    - cargo fmt --all -- --check
+    - cargo check --locked --all-targets
+    - cargo clippy --locked --all-targets -- -D warnings
+    - cargo test --locked
+    - cargo test --locked --release
+    - cargo build --locked --release
+    - |
+      if LC_ALL=C grep -aFq -e "${CI_PROJECT_DIR:?}/" -e "${HOME:?}/" \
+          -e "${CARGO_HOME:-$HOME/.cargo}/" -e "${RUSTUP_HOME:-$HOME/.rustup}/" \
+          "target/release/rupass" "target/release/librust_unique_pass.rlib"; then
+        echo "Local build path found in a release artifact" >&2
+        exit 1
+      else
+        test "$?" -eq 1
+      fi
+    - cargo publish --locked --dry-run
     # 依存関係の脆弱性スキャン（本番依存も含む）
-    - cargo install cargo-audit --locked
+    - cargo install cargo-audit --version 0.23.0 --locked
     - cargo audit --deny warnings
   allow_failure: false
   rules:
@@ -28,12 +33,13 @@ test-job:
 
 deploy-job:
   stage: deploy
+  variables:
+    CARGO_REGISTRY_TOKEN: $CARTIS_API_KEY
   needs:
     - test-job
   script:
-    - echo "Start execution of deploy-job"
-    - cargo build --release
-    - cargo publish --token $CARGO_REGISTRY_TOKEN
+    - cargo build --locked --release
+    - cargo publish --locked
   rules:
     # main ブランチに付与されたタグの場合のみ実行
     - if: '$CI_COMMIT_TAG && $CI_COMMIT_REF_NAME == "main"'

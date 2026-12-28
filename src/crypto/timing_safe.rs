@@ -22,7 +22,7 @@ limitations under the License. */
 /// - 固定回数の処理でタイミング差を平坦化し、必要に応じて一様性を優先
 /// - subtleクレート等の業界標準技術を活用
 ///
-use crate::core::app_errors::{GenerationError, Result};
+use crate::core::app_errors::Result;
 use rand::{CryptoRng, Rng};
 use subtle::{Choice, ConstantTimeEq};
 
@@ -132,8 +132,7 @@ impl TimingSafeOps {
     /// - ハイブリッドで候補が得られない場合はリジェクションサンプリングでバイアス排除を優先
     /// - 定時間性は近似であり、厳密保証ではない
     ///
-    /// # Errors
-    /// RNGが失敗した場合はエラーを返します。
+    /// `Rng` のエラー型は `Infallible` です。互換性のため戻り値は `Result` を維持します。
     pub fn secure_random_index<R>(rng: &mut R, max: usize) -> Result<usize>
     where
         R: Rng + CryptoRng + ?Sized,
@@ -153,7 +152,7 @@ impl TimingSafeOps {
         let mut selected_flag = 0u8;
 
         for _ in 0..Self::HYBRID_ATTEMPTS {
-            let random_value = Self::next_random_usize(rng)?;
+            let random_value = Self::next_random_usize(rng);
             let candidate = random_value & mask;
             let valid = (candidate < max) as u8;
             let take = valid & (selected_flag ^ 1);
@@ -168,7 +167,7 @@ impl TimingSafeOps {
 
         // フォールバック: バイアス排除を優先
         loop {
-            let random_value = Self::next_random_usize(rng)?;
+            let random_value = Self::next_random_usize(rng);
             let candidate = random_value & mask;
             if candidate < max {
                 return Ok(candidate);
@@ -176,15 +175,14 @@ impl TimingSafeOps {
         }
     }
 
-    fn next_random_usize<R>(rng: &mut R) -> Result<usize>
+    fn next_random_usize<R>(rng: &mut R) -> usize
     where
         R: Rng + CryptoRng + ?Sized,
     {
         const USIZE_BYTES: usize = std::mem::size_of::<usize>();
         let mut bytes = [0u8; USIZE_BYTES];
-        rng.try_fill_bytes(&mut bytes)
-            .map_err(|err| GenerationError::RngFailure(err.to_string()))?;
-        Ok(usize::from_le_bytes(bytes))
+        rng.fill_bytes(&mut bytes);
+        usize::from_le_bytes(bytes)
     }
 }
 
