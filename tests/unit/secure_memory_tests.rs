@@ -250,7 +250,7 @@ async fn both_generation_paths_fail_closed_independently_of_strict_and_quiet() -
     let bundle = initialize_bundle(&args)?;
     let mut stream = get_global_rng()?.stream();
     let mut ui = StdioInterface::default();
-    args.timeout_ms = 0;
+    args.timeout_ms = 10;
     for (score, strict, quiet) in [(4, true, false), (4, false, true), (1, false, false)] {
         args.strict = strict;
         args.quiet = quiet;

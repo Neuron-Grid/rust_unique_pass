@@ -4,6 +4,55 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Password policy options**: Added optional ASCII-only and character exclusion
+  rules, minimum counts for each character class, a UTF-8 byte limit, a limit
+  on repeated consecutive characters, and first/last character class rules.
+  Policy feasibility is checked before candidate search, and generated results
+  must satisfy the selected constraints.
+- **Automation output modes**: Added `--automation`, `--output-fd`,
+  `--status-json`, and `--require-no-dump`. Automation is non-interactive and
+  strict. Password output uses one line, an explicitly requested descriptor is
+  caller-owned and never falls back to stdout, and status JSON excludes secrets.
+
+### Changed
+- Public Rust generation functions now reject `timeout_ms` outside
+  10–3,600,000 ms and `min_score` outside 0–4 before requesting randomness.
+  This also applies to the explicit score override. Previously accepted
+  out-of-range inputs fail. Public types and function signatures are unchanged.
+- Interactive prompts, retries and input diagnostics moved from stdout to
+  stderr, including in normal mode. Successful reports and requested strength
+  results remain on stdout. `--quiet` and `--porcelain` retain one-line output.
+- `--all` now accepts and honors `--symbols-set`. Overlap between custom
+  symbols and an enabled ASCII class is rejected when an explicit minimum
+  or endpoint constraint makes class membership ambiguous.
+- Generation now reuses preallocated zeroizing buffers. The legacy
+  `produce_secure_password` evaluates each candidate immediately.
+- Randomness still comes from the OS. Statistics use a monotonic clock for
+  elapsed time and count successful requests under a single lock.
+- Removed the optional `zeroize_derive` dependency but retained its feature
+  name for compatibility. Tokio's `time` feature is test-only.
+- GitLab publishing requires a protected canonical version tag matching the
+  manifest and current main tip, successful checks and a manual action.
+- **Input and password limits**: Unified the 15–1024 Unicode scalar-value
+  length range and 3072-byte UTF-8 ceiling. Reject control, format-control,
+  default-ignorable, line-separator, and paragraph-separator characters.
+- **Strength reporting**: Distinguish estimated guesses from theoretical
+  generator entropy. Report evaluated character count separately from total
+  length when zxcvbn's 100-character evaluation limit applies.
+- **Memory-protection documentation**: Clarified platform requirements and
+  that zeroization does not guarantee removal of every copy outside the
+  protected buffers. Documented that `SecureMemory::try_unlock` requires an
+  all-zero region, does not erase data, does not relock on later writes, and
+  does not change dump-exclusion state. Drop still zeroizes the full region.
+- **CLI contracts**: Documented prompt, password, warning, and error streams;
+  Unix-only `--output-fd`; the 10–3,600,000 ms timeout range; and exit codes
+  0–3. Corrected the strength label to identify the reported bit value as
+  log2 estimated guesses rather than generator entropy.
+- **Development baseline**: Document Rust 1.101.0 Stable and 64-bit Linux,
+  macOS, and Windows targets. The README describes develop, while the
+  crates.io package may not include unreleased changes.
+
 ### Security
 - **Final password flow now stores secrets in `SecureString`**:
   The generated password is now promoted into locked secure memory at the end

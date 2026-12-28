@@ -252,13 +252,54 @@ fn test_jpn_translation_error_message() -> TestResult<()> {
     };
 
     let bundle = initialize_bundle(&args).map_err(|e| format!("bundle init failed: {e:?}"))?;
-    // jpn.ftl は "error_password_too_short" = "パスワードは15文字以上を推奨します。" など
     let too_short = get_translation(&bundle, "error_password_too_short", None)
         .map_err(|e| format!("translation failed: {e:?}"))?;
     assert!(
-        too_short.contains("パスワードは15文字以上を推奨します。"),
-        "Japanese short password error message should match"
+        too_short.contains("15〜1024文字"),
+        "Japanese password length message should state the supported range"
     );
+    Ok(())
+}
+
+#[test]
+fn required_phase_two_translation_keys_exist_in_all_languages() -> TestResult<()> {
+    for language in ["eng", "jpn", "deu"] {
+        let args = RupassArgs {
+            language: Some(language.to_string()),
+            password_length: None,
+            all: false,
+            no_prompt: false,
+            numbers: false,
+            no_numbers: false,
+            uppercase: false,
+            no_uppercase: false,
+            lowercase: false,
+            no_lowercase: false,
+            symbols: false,
+            no_symbols: false,
+            symbols_set: None,
+            timeout_ms: 150,
+            min_score: 4,
+            strict: false,
+            show_strength: false,
+            quiet: false,
+        };
+        let bundle = initialize_bundle(&args)
+            .map_err(|e| format!("{language} bundle init failed: {e:?}"))?;
+        for key in [
+            "error_password_too_short",
+            "error_invalid_charset",
+            "warning_empty_special_chars",
+            "warning_best_effort_used",
+            "error_target_unmet_strict",
+            "error_infeasible_charset",
+            "info_strength_line",
+            "info_strength_line_evaluated",
+        ] {
+            get_translation(&bundle, key, None)
+                .map_err(|e| format!("{language} translation {key} missing: {e:?}"))?;
+        }
+    }
     Ok(())
 }
 

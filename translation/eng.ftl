@@ -6,7 +6,8 @@
 error_invalid_input = "Invalid input.
  Please enter y or n."
 error_invalid_number = "Please enter a valid number."
-error_password_too_short = "A minimum of 15 characters is recommended for passwords."
+error_password_too_short = "Password length must be between 15 and 1024 characters."
+error_invalid_charset = "Error: The selected character set or password policy is invalid."
 error_user_input = "Failed to read line of user."
 error_parse = "Failed to parse."
 read_error = "Read error"
@@ -22,7 +23,7 @@ question_enter_special_chars = "Enter special characters to use. (e.g. !@#|$)"
 question_lowercase = "Include lowercase letters?"
 question_numbers = "Include numbers?"
 question_password_length = "Please enter a password length.
- 15 or more is recommended."
+ Choose between 15 and 1024 characters."
 question_special_chars = "Include special characters?"
 question_uppercase = "Include uppercase letters?"
 
@@ -33,7 +34,9 @@ default_special_chars_message = "The special characters used by default are: { $
 generated_password = "Password Generation Result"
 
 # New messages for time-budgeted strength search
-warning_best_effort_used = "Warning: Could not reach target score { $targetScore } within { $budgetMs } ms. Using best candidate: score { $bestScore } ({ $entropyBits } bits)."
+warning_empty_special_chars = "Empty input received, using default special characters."
+warning_best_effort_used = "Warning: Could not reach target score { $targetScore } within { $budgetMs } ms. Using best candidate: score { $bestScore } (estimated guesses: { $entropyBits } bits)."
 error_target_unmet_strict = "Error: Could not reach target score { $targetScore } within { $budgetMs } ms."
 error_infeasible_charset = "Error: The selected character set cannot produce a password of the requested length within the byte-length limit ({ $detail })."
-info_strength_line = "Strength: { $score }/4 (entropy: { $entropyBits } bits)"
+info_strength_line = "Strength: { $score }/4 (estimated guesses: { $entropyBits } bits)"
+info_strength_line_evaluated = "Strength: { $score }/4 (estimated guesses: { $entropyBits } bits; evaluated { $evaluatedChars } of { $totalChars } characters)"

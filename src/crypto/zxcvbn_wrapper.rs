@@ -2,12 +2,14 @@ use zxcvbn::zxcvbn;
 
 pub const MAX_PASSWORD_CHARS: usize = 1024;
 pub const MAX_PASSWORD_BYTES: usize = 3072;
+pub(crate) const EVALUATION_LIMIT: usize = 100;
 
 /// zxcvbnによるパスワード強度推定（推奨）
 /// # 引数
 /// - `password`: 評価対象のパスワード文字列
 /// # 戻り値
-/// - Ok((エントロピー[bit], スコア[0-4])): 成功時
+/// - 成功時は推定試行回数の log2 値（ビット）とスコア（0〜4）を返します。
+/// - 強度推定は先頭100 Unicode文字を対象とします。
 /// - Err(String): エラー詳細
 /// # セキュリティ考慮事項
 /// - この関数はzxcvbnアルゴリズムを用いてパスワード強度を推定します。
@@ -32,8 +34,10 @@ pub fn zxcvbn_entropy_score(password: &str) -> Result<(f64, u8), String> {
     }
 
     let analysis = zxcvbn(password, &[]);
-    let guesses_f = analysis.guesses() as f64;
-    let bits_of_entropy = guesses_f.log10() * std::f64::consts::LOG2_10;
+    let bits_of_guesses = analysis.guesses_log10() * std::f64::consts::LOG2_10;
+    if !bits_of_guesses.is_finite() || bits_of_guesses < 0.0 {
+        return Err("invalid strength estimate".to_string());
+    }
     let score_u8: u8 = analysis.score().into();
-    Ok((bits_of_entropy, score_u8))
+    Ok((bits_of_guesses, score_u8))
 }

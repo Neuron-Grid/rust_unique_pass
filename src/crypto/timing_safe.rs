@@ -12,31 +12,21 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License. */
 
-///
-/// # Timing Safe Operations モジュール
-///
-/// 本モジュールはタイミング攻撃・キャッシュ攻撃・電力解析攻撃などのサイドチャネル攻撃対策を目的とした各種セキュア操作を提供します。
-///
-/// ## セキュリティ設計方針
-/// - 比較・選択・シャッフルは可能な範囲で定時間に近づける
-/// - 固定回数の処理でタイミング差を平坦化し、必要に応じて一様性を優先
-/// - subtleクレート等の業界標準技術を活用
-///
 use crate::core::app_errors::Result;
 use rand::{CryptoRng, Rng};
 use subtle::{Choice, ConstantTimeEq};
 
-/// タイミング攻撃対策を施したセキュア操作
+/// 文字列や乱数を扱う補助関数です。厳密な定時間動作は保証しません。
 pub struct TimingSafeOps;
 
 impl TimingSafeOps {
     const HYBRID_ATTEMPTS: usize = 8;
 
-    /// 定時間文字選択
+    /// 全要素を順に走査して文字を選択します。
     ///
     /// # セキュリティ
-    /// - インデックスに関わらず、常に同じ時間で文字を選択
-    /// - タイミング攻撃を防止
+    /// 実行時間は文字集合の長さやコンパイラ、ハードウェアに依存します。
+    /// 定時間性やタイミング攻撃への耐性は保証しません。
     pub fn constant_time_select(chars: &[char], index: usize) -> Option<char> {
         if chars.is_empty() {
             return None;
@@ -51,7 +41,7 @@ impl TimingSafeOps {
         for (i, &ch) in chars.iter().enumerate() {
             // i == safe_indexの場合に1、そうでない場合に0
             let is_target = Choice::from((i == safe_index) as u8);
-            // 定時間で選択
+            // choice による値選択だけを行う。周囲の処理時間は保証しない。
             result = Self::conditional_select_char(result, ch, is_target);
         }
 
@@ -72,16 +62,15 @@ impl TimingSafeOps {
         char::from_u32(result).unwrap_or(a)
     }
 
-    /// 定時間比較
+    /// 2つの文字列を比較します。
     ///
     /// # セキュリティ
-    /// - 文字列長が異なる場合も定時間で比較
-    /// - subtleクレートによる定時間比較
-    /// - タイミング攻撃を防止
-    /// - 入力長に比例して処理量が変わるため、長さの情報は漏れる可能性がある
+    /// 同じ長さの場合は `subtle` のバイト列比較を使います。異なる長さでは
+    /// 最大の入力長に応じて処理し、長さや実行環境から情報が漏れる可能性があります。
+    /// この関数全体で厳密な定時間性は保証しません。
     pub fn constant_time_compare(a: &str, b: &str) -> bool {
         if a.len() != b.len() {
-            // 長さが異なる場合も、定時間で比較を行う
+            // 入力長の差を含めて比較結果を返す。
             return Self::constant_time_compare_bytes(a.as_bytes(), b.as_bytes());
         }
 
@@ -109,11 +98,10 @@ impl TimingSafeOps {
         result.unwrap_u8() == 1
     }
 
-    /// ダミー操作によるタイミングノイズ追加
+    /// 互換性のため残しているダミー演算です。
     ///
     /// # 注意
-    /// この処理は「定時間保証」を提供しません。
-    /// 互換目的で残す軽量な処理であり、可変遅延は導入しません。
+    /// 演算は予測可能で、タイミングノイズや攻撃耐性を提供しません。
     pub fn add_timing_noise() {
         let mut dummy = 0u64;
         for _ in 0..4 {
@@ -128,9 +116,9 @@ impl TimingSafeOps {
     /// セキュアなインデックス生成
     ///
     /// # セキュリティ
-    /// - 固定回数の試行で候補を探索し、失敗時は一様性を優先するハイブリッド方式
-    /// - ハイブリッドで候補が得られない場合はリジェクションサンプリングでバイアス排除を優先
-    /// - 定時間性は近似であり、厳密保証ではない
+    /// 最初に成功した値を最大8回の候補取得から選びます。成功値が得られない場合は
+    /// リジェクションサンプリングを続けるため、実行回数は一定ではありません。
+    /// 定時間性は保証しません。
     ///
     /// `Rng` のエラー型は `Infallible` です。互換性のため戻り値は `Result` を維持します。
     pub fn secure_random_index<R>(rng: &mut R, max: usize) -> Result<usize>
@@ -147,7 +135,7 @@ impl TimingSafeOps {
             None => usize::MAX,
         };
 
-        // ハイブリッド方式: 固定回数での候補探索（定時間に近づける）
+        // 固定回数の候補取得後、値がなければ一様性を優先して再取得する。
         let mut selected = 0usize;
         let mut selected_flag = 0u8;
 
@@ -180,42 +168,34 @@ impl TimingSafeOps {
         R: Rng + CryptoRng + ?Sized,
     {
         const USIZE_BYTES: usize = std::mem::size_of::<usize>();
-        let mut bytes = [0u8; USIZE_BYTES];
-        rng.fill_bytes(&mut bytes);
-        usize::from_le_bytes(bytes)
+        let mut bytes = zeroize::Zeroizing::new([0u8; USIZE_BYTES]);
+        rng.fill_bytes(bytes.as_mut());
+        usize::from_le_bytes(*bytes)
     }
 }
 
 impl TimingSafeOps {
-    /// 文字列を連結します。
+    /// 2つの文字列を先頭から最大 `max_len` 個のUnicodeスカラー値まで連結します。
     ///
     /// # 注意
-    /// この関数は、入力文字列の長さに比例した時間で実行されます（O(n)）。
-    /// UTF-8の可変長文字エンコーディングの性質上、真の定時間での文字列操作は非常に複雑です。
-    /// この関数はタイミング攻撃に対する耐性を提供しないため、セキュリティクリティカルな文脈での使用には注意が必要です。
+    /// この関数は定時間性やタイミング攻撃への耐性を提供しません。
     pub fn constant_time_concat(s1: &str, s2: &str, max_len: usize) -> String {
-        let mut result = String::with_capacity(max_len);
-        let mut iter = s1.chars().chain(s2.chars());
-
-        // 常に最大長まで処理
-        for _ in 0..max_len {
-            if let Some(ch) = iter.next() {
-                result.push(ch);
-            } else {
-                // パディング
-                // 実際には追加されない
-                let _ = result.capacity();
-            }
+        let cap = s1
+            .len()
+            .saturating_add(s2.len())
+            .min(max_len.saturating_mul(4));
+        let mut result = String::with_capacity(cap);
+        for ch in s1.chars().chain(s2.chars()).take(max_len) {
+            result.push(ch);
         }
-
         result
     }
 
-    /// セキュアなシャッフル
+    /// Fisher–Yates アルゴリズムでスライスをシャッフルします。
     ///
     /// # セキュリティ
-    /// - Fisher-Yatesアルゴリズムを用い、バイアスを抑えたインデックス選択を行う
-    /// - 定時間性は近似であり、必要に応じて一様性を優先
+    /// 乱数インデックス取得でのリジェクションにより実行時間が変わるため、
+    /// 定時間性は保証しません。
     pub fn secure_shuffle<T, R>(items: &mut [T], rng: &mut R) -> Result<()>
     where
         R: Rng + CryptoRng + ?Sized,

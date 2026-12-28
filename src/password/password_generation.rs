@@ -12,24 +12,20 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License. */
 
+use crate::AdditionalProtectionStatus;
 use crate::core::app_errors::{GenerationError, Result};
 use crate::crypto::global_rng::ByteStream;
 use crate::crypto::secure_memory::SecureString;
 use crate::crypto::zxcvbn_wrapper::zxcvbn_entropy_score;
 use crate::password::password_length::{validate_password_byte_length, validate_password_length};
+use crate::password::policy::Policy;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
-use zxcvbn::{Score, zxcvbn};
 
-// 将来の拡張用に保持
-#[allow(dead_code)]
-const MAX_GENERATION_ATTEMPTS: usize = 500000;
-// 将来の拡張用に保持
-#[allow(dead_code)]
-const STRENGTH_CHECK_INTERVAL: usize = 10;
-pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
-
-const MIN_PASSWORD_CHARS: usize = 8;
+const MAX_GENERATION_ATTEMPTS: usize = 500_000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 3_600_000;
+pub(crate) const MIN_TIMEOUT_MS: u64 = 10;
+pub(crate) const MAX_SCORE: u8 = 4;
 
 /// # Overview
 /// 与えられた文字集合構成で `length` 文字のパスワードが
@@ -91,6 +87,36 @@ pub(crate) fn validate_charset_feasibility(
         )));
     }
 
+    // A homogeneous alphabet (including mandatory positions) can never pass.
+    // A second distinct scalar must fit even when the cheapest choice for
+    // every position is the same (e.g. 1024 three-byte symbols plus an emoji).
+    let mut cheapest = None;
+    let mut extra = usize::MAX;
+    for set in req
+        .iter()
+        .map(Vec::as_slice)
+        .chain((remaining > 0).then_some(all_vec))
+    {
+        let Some(&ch) = set.iter().min_by_key(|c| c.len_utf8()) else {
+            continue;
+        };
+        if *cheapest.get_or_insert(ch) != ch {
+            return Ok(());
+        }
+        if let Some(cost) = set
+            .iter()
+            .filter(|&&c| c != ch)
+            .map(|c| c.len_utf8() - ch.len_utf8())
+            .min()
+        {
+            extra = extra.min(cost);
+        }
+    }
+    if min_possible_bytes.saturating_add(extra) > crate::MAX_PASSWORD_BYTES {
+        return Err(GenerationError::InvalidCharset(
+            "two distinct characters must fit".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -128,66 +154,20 @@ impl PasswordStrengthEvaluator for ZxcvbnEvaluator {
     }
 }
 
-/// 候補文字列の解析結果
-struct CandidateAnalysis {
-    char_len: usize,
-    byte_len: usize,
-    all_same: bool,
-}
-
-/// 候補文字列を1回走査で解析する
-fn analyze_candidate(candidate: &str) -> CandidateAnalysis {
-    let mut char_len = 0usize;
-    let mut first_char: Option<char> = None;
-    let mut all_same = true;
-
-    for ch in candidate.chars() {
-        char_len = char_len.saturating_add(1);
-        if let Some(first) = first_char {
-            if ch != first {
-                all_same = false;
-            }
-        } else {
-            first_char = Some(ch);
-        }
-    }
-
-    if char_len == 0 {
-        all_same = false;
-    }
-
-    CandidateAnalysis {
-        char_len,
-        byte_len: candidate.len(),
-        all_same,
-    }
-}
-
-/// 候補の基本検証と強度評価を行う
 fn evaluate_candidate(
     candidate: &str,
-    config: &StrengthSearchConfig<'_>,
     evaluator: &dyn PasswordStrengthEvaluator,
-) -> Result<Option<CandidateScore>> {
-    let analysis = analyze_candidate(candidate);
-    if analysis.char_len != config.len {
-        return Ok(None);
-    }
-    if analysis.char_len < MIN_PASSWORD_CHARS {
-        return Ok(None);
-    }
-    if analysis.byte_len > crate::crypto::zxcvbn_wrapper::MAX_PASSWORD_BYTES {
-        return Ok(None);
-    }
-    if analysis.all_same {
-        return Ok(None);
-    }
-
+) -> Result<CandidateScore> {
     let (score, bits) = evaluator.score_entropy(candidate)?;
-    Ok(Some(CandidateScore {
+    if score > MAX_SCORE || !bits.is_finite() || bits < 0.0 {
+        return Err(GenerationError::StrengthEvaluationError(
+            "invalid strength estimate".into(),
+        ));
+    }
+    Ok(CandidateScore {
         score,
         entropy_bits: bits,
-    }))
+    })
 }
 
 /// 時刻依存を分離するためのクロック抽象化
@@ -214,212 +194,184 @@ impl Clock for SystemClock {
     }
 }
 
-/// 強度探索の設定
-struct StrengthSearchConfig<'a> {
-    all_vec: &'a [char],
-    req: &'a [Vec<char>],
-    len: usize,
-    timeout_ms: u64,
-    min_score: u8,
-    strict: bool,
+/// Validated before the first OS RNG request. Tests can inject a zero-duration clock budget.
+pub(crate) struct StrengthSearchConfig {
+    pub(super) all_vec: Vec<char>,
+    pub(super) req: Vec<Vec<char>>,
+    pub(super) policy: Option<Policy>,
+    pub(super) len: usize,
+    pub(super) timeout_ms: u64,
+    pub(super) min_score: u8,
+    pub(super) strict: bool,
 }
 
-/// ベスト候補の保持
-struct BestCandidate {
-    password: Option<Zeroizing<String>>,
-    score: u8,
-    entropy_bits: f64,
+/// Only non-secret observations survive a failed search.
+#[derive(Default)]
+pub(crate) struct SearchStatus {
+    pub score: Option<u8>,
+    pub dump: Option<AdditionalProtectionStatus>,
 }
 
-impl BestCandidate {
-    fn new() -> Self {
-        Self {
-            password: None,
-            score: 0,
-            entropy_bits: 0.0,
+struct Workspace {
+    chars: Zeroizing<Vec<char>>,
+    text: Zeroizing<String>,
+}
+
+fn text_buffer(len: usize) -> Result<Zeroizing<String>> {
+    let capacity = len.checked_mul(4).ok_or(GenerationError::InvalidLength)?;
+    let mut text = Zeroizing::new(String::new());
+    text.try_reserve_exact(capacity)
+        .map_err(|_| GenerationError::GenerationFailed)?;
+    Ok(text)
+}
+
+impl Workspace {
+    fn new(len: usize) -> Result<Self> {
+        let mut chars = Zeroizing::new(Vec::new());
+        chars
+            .try_reserve_exact(len)
+            .map_err(|_| GenerationError::GenerationFailed)?;
+        Ok(Self {
+            chars,
+            text: text_buffer(len)?,
+        })
+    }
+
+    fn assemble<S: ByteStream>(
+        &mut self,
+        sampler: &mut StreamingIndexSampler<S>,
+        all: &[char],
+        len: usize,
+        req: &[Vec<char>],
+        policy: Option<&Policy>,
+        mut swaps: Option<&mut usize>,
+    ) -> Result<bool> {
+        let chars = &mut self.chars;
+        let filled = (|| -> Result<()> {
+            if let Some(policy) = policy {
+                policy.fill(chars, |max| sampler.next_index(max))?;
+                if !policy.accepts(chars) {
+                    return Err(GenerationError::GenerationFailed);
+                }
+            } else {
+                for set in req.iter().filter(|set| !set.is_empty()) {
+                    chars.push(set[sampler.next_index(set.len())?]);
+                }
+                while chars.len() < len {
+                    chars.push(all[sampler.next_index(all.len())?]);
+                }
+                for i in (1..chars.len()).rev() {
+                    let j = sampler.next_index(i + 1)?;
+                    chars.swap(i, j);
+                    if let Some(count) = swaps.as_deref_mut() {
+                        *count += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let valid =
+            filled.is_ok() && chars.len() == len && chars.windows(2).any(|pair| pair[0] != pair[1]);
+        if valid {
+            for &ch in chars.iter() {
+                self.text.push(ch);
+            }
         }
-    }
-
-    fn should_replace(&self, scored: &CandidateScore) -> bool {
-        scored.score > self.score
-            || (scored.score == self.score && scored.entropy_bits > self.entropy_bits)
-    }
-
-    fn update(&mut self, candidate: Zeroizing<String>, scored: &CandidateScore) {
-        self.score = scored.score;
-        self.entropy_bits = scored.entropy_bits;
-        self.password = Some(candidate);
+        chars.zeroize();
+        filled?;
+        Ok(valid && validate_password_byte_length(&self.text).is_ok())
     }
 }
 
-fn assemble_random_password_with_sampler<S: ByteStream>(
-    sampler: &mut StreamingIndexSampler<S>,
-    all_vec: &[char],
-    len: usize,
-    req: &[Vec<char>],
-) -> Result<Option<String>> {
-    if all_vec.is_empty() {
-        return Ok(None);
+impl StrengthSearchConfig {
+    pub(super) fn search(
+        &self,
+        rng: &mut impl ByteStream,
+        evaluator: &dyn PasswordStrengthEvaluator,
+        status: &mut SearchStatus,
+    ) -> Result<GenerationOutcome> {
+        produce_password_within_time_sync_with_sampler_and_clock(
+            &mut StreamingIndexSampler::new(rng),
+            self,
+            evaluator,
+            &SystemClock::new(),
+            status,
+        )
     }
-    assemble_random_password_internal(sampler, all_vec, len, req, None)
 }
 
 fn produce_password_within_time_sync_with_sampler_and_clock<S: ByteStream, C: Clock>(
     sampler: &mut StreamingIndexSampler<S>,
-    config: &StrengthSearchConfig<'_>,
+    config: &StrengthSearchConfig,
     evaluator: &dyn PasswordStrengthEvaluator,
     clock: &C,
+    status: &mut SearchStatus,
 ) -> Result<GenerationOutcome> {
-    validate_password_length(config.len)?;
-    if config.timeout_ms > MAX_TIMEOUT_MS {
-        return Err(GenerationError::InvalidTimeout);
-    }
-    if config.all_vec.is_empty() {
-        return Err(GenerationError::GenerationFailed);
-    }
-    if config.req.len() > config.len {
-        return Err(GenerationError::InvalidLength);
-    }
     let deadline = clock
         .now()
         .checked_add(Duration::from_millis(config.timeout_ms))
         .ok_or(GenerationError::InvalidTimeout)?;
-    let mut attempts: u64 = 0;
-    let mut best = BestCandidate::new();
+    let mut workspace = Workspace::new(config.len)?;
+    let mut best: Option<(Zeroizing<String>, CandidateScore)> = None;
+    let mut first = true;
 
-    loop {
-        // 最低1回は候補生成を試しつつ、2回目以降は期限を超えたら即終了する。
-        if attempts > 0 && clock.now() >= deadline {
-            break;
-        }
-        attempts = attempts.saturating_add(1);
-
-        if let Some(candidate) =
-            assemble_random_password_with_sampler(sampler, config.all_vec, config.len, config.req)?
-        {
-            let candidate = Zeroizing::new(candidate);
-            let scored = evaluate_candidate(candidate.as_str(), config, evaluator)?;
-
-            if let Some(scored) = scored {
-                if scored.score >= config.min_score {
-                    // ベスト候補が確定した瞬間に SecureString へコピーする。
-                    // 失敗時は中間バッファの内容を漏らさないよう、
-                    // エラー詳細を握り潰して GenerationFailed に統一する。
-                    let secured = SecureString::new(candidate.as_str())
-                        .map_err(|_| GenerationError::GenerationFailed)?;
-                    drop(candidate);
-                    return Ok(GenerationOutcome {
-                        password: secured,
-                        score: scored.score,
-                        entropy_bits: scored.entropy_bits,
-                        reached_target: true,
-                    });
-                }
-                if best.should_replace(&scored) {
-                    best.update(candidate, &scored);
-                }
+    // Always allow one attempt. No subsequent evaluation begins after the budget check fails.
+    while first || clock.now() < deadline {
+        first = false;
+        if workspace.assemble(
+            sampler,
+            &config.all_vec,
+            config.len,
+            &config.req,
+            config.policy.as_ref(),
+            None,
+        )? {
+            let scored = evaluate_candidate(&workspace.text, evaluator)?;
+            if scored.score >= config.min_score {
+                status.score = Some(scored.score);
+                best = Some((workspace.text, scored));
+                break;
+            }
+            if best.as_ref().is_none_or(|(_, old)| {
+                (scored.score, scored.entropy_bits) > (old.score, old.entropy_bits)
+            }) {
+                status.score = Some(scored.score);
+                let spare = match best.take() {
+                    Some((old, _)) => old,
+                    None => text_buffer(config.len)?,
+                };
+                best = Some((std::mem::replace(&mut workspace.text, spare), scored));
             }
         }
-
-        // 試行後にも期限を確認し、超過を1試行分に限定する。
+        workspace.text.zeroize();
         if clock.now() >= deadline {
             break;
         }
     }
 
-    // 期限切れ/回数到達
-    if let Some(pwd) = best.password {
-        if config.strict && best.score < config.min_score {
-            return Err(GenerationError::StrictTargetUnmet);
-        }
-        // ベスト候補を SecureString へ移送する。
-        // 中間バッファ `pwd` はこの関数の戻り値には含まれず、drop 時にゼロ化される。
-        let secured =
-            SecureString::new(pwd.as_str()).map_err(|_| GenerationError::GenerationFailed)?;
-        drop(pwd);
-        return Ok(GenerationOutcome {
-            password: secured,
-            score: best.score,
-            entropy_bits: best.entropy_bits,
-            reached_target: false,
-        });
+    let (candidate, scored) = best.ok_or(GenerationError::GenerationFailed)?;
+    let reached_target = scored.score >= config.min_score;
+    if config.strict && !reached_target {
+        return Err(GenerationError::StrictTargetUnmet);
     }
-
-    Err(GenerationError::GenerationFailed)
+    let password = SecureString::new(&candidate).map_err(|err| {
+        status.dump = err.additional_protection_status();
+        GenerationError::GenerationFailed
+    })?;
+    drop(candidate);
+    Ok(GenerationOutcome {
+        password,
+        score: scored.score,
+        entropy_bits: scored.entropy_bits,
+        reached_target,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn produce_password_within_time_sync<S: ByteStream + ?Sized>(
-    rng: &mut S,
-    all_vec: &[char],
-    req: &[Vec<char>],
-    len: usize,
-    timeout_ms: u64,
-    min_score: u8,
-    strict: bool,
-    evaluator: &dyn PasswordStrengthEvaluator,
-) -> Result<GenerationOutcome> {
-    let mut sampler = StreamingIndexSampler::new(rng);
-    let clock = SystemClock::new();
-    let config = StrengthSearchConfig {
-        all_vec,
-        req,
-        len,
-        timeout_ms,
-        min_score,
-        strict,
-    };
-    produce_password_within_time_sync_with_sampler_and_clock(
-        &mut sampler,
-        &config,
-        evaluator,
-        &clock,
-    )
-}
-
-/// # Overview
-/// 指定の時間予算内で、zxcvbnスコア/エントロピーに基づいてパスワードを探索します。
-/// `min_score` 到達で早期終了します。
-///
-/// # Arguments
-/// * `rng`: バイトストリームを提供する乱数ソース。
-#[allow(clippy::unused_async)]
-#[allow(clippy::too_many_arguments)]
-pub async fn produce_password_within_time(
-    rng: &mut impl ByteStream,
-    all_vec: &[char],
-    req: &[Vec<char>],
-    len: usize,
-    timeout_ms: u64,
-    min_score: u8,
-    strict: bool,
-    evaluator: &dyn PasswordStrengthEvaluator,
-) -> Result<GenerationOutcome> {
-    produce_password_within_time_sync(
-        rng, all_vec, req, len, timeout_ms, min_score, strict, evaluator,
-    )
-}
-
-/// # Overview
-/// 指定された文字セットと長さに基づいて、安全なパスワードを生成します。
-///
-/// # Arguments
-/// * `rng`: バイトストリームを提供する乱数ソース。
-/// * `all_vec`: パスワードに使用可能な全ての文字を含むスライス。
-/// * `len`: 生成するパスワードの長さ。
-/// * `req`: パスワードに最低1文字含める必要がある文字セットのリストを含むスライス。
-///
-/// # Returns
-/// 安全なパスワードが生成された場合、[`Zeroizing<String>`] でラップされたパスワードを返します。
-#[doc(alias = "generate")]
-#[doc(alias = "password")]
-#[doc(alias = "secure")]
-#[allow(clippy::unused_async)]
-// 将来の拡張用に保持
-#[allow(dead_code)]
+/// Legacy fixed-attempt API. The returned zeroizing buffer is not locked.
+/// Use [`crate::generate_password_flow`] for a locked result.
 #[deprecated(
     since = "0.11.0",
-    note = "Use produce_password_within_time instead. This legacy API runs a fixed-attempt loop and is kept only for source compatibility; it will be removed in a future release."
+    note = "Use generate_password_flow for a locked result."
 )]
 pub async fn produce_secure_password(
     rng: &mut impl ByteStream,
@@ -428,107 +380,29 @@ pub async fn produce_secure_password(
     req: &[Vec<char>],
 ) -> Result<Zeroizing<String>> {
     validate_password_length(len)?;
-
-    // 入力検証の強化
-    if all_vec.is_empty() {
-        return Err(GenerationError::GenerationFailed);
-    }
     if req.len() > len {
         return Err(GenerationError::InvalidLength);
     }
-
-    // 到達可能性の事前検査: 旧 API でも DoS 抜け道を作らないため、
-    // 新 API と同じ helper を呼び出して到達不能な構成を即座に弾く。
+    if all_vec
+        .iter()
+        .chain(req.iter().flatten())
+        .copied()
+        .any(crate::cli::forbidden_symbol)
+    {
+        return Err(GenerationError::InvalidCharset("invalid character".into()));
+    }
     validate_charset_feasibility(all_vec, req, len)?;
-
     let mut sampler = StreamingIndexSampler::new(rng);
-    let mut candidates: Vec<Zeroizing<String>> = Vec::with_capacity(STRENGTH_CHECK_INTERVAL);
-
-    for attempt in 1..=MAX_GENERATION_ATTEMPTS {
-        if let Some(pwd) = assemble_random_password_with_sampler(&mut sampler, all_vec, len, req)? {
-            candidates.push(Zeroizing::new(pwd));
-
-            // 定期的にバッチで強度チェック - CPU効率改善
-            if attempt % STRENGTH_CHECK_INTERVAL == 0 || attempt == MAX_GENERATION_ATTEMPTS {
-                for candidate in candidates.drain(..) {
-                    if is_strong(&candidate) {
-                        return Ok(candidate);
-                    }
-                }
-            }
+    let mut workspace = Workspace::new(len)?;
+    for _ in 0..MAX_GENERATION_ATTEMPTS {
+        if workspace.assemble(&mut sampler, all_vec, len, req, None, None)?
+            && evaluate_candidate(&workspace.text, &ZxcvbnEvaluator)?.score == MAX_SCORE
+        {
+            return Ok(workspace.text);
         }
+        workspace.text.zeroize();
     }
-
     Err(GenerationError::GenerationFailed)
-}
-
-#[allow(clippy::unused_async)]
-// 将来の拡張用に保持
-#[allow(dead_code)]
-fn assemble_random_password(
-    rng: &mut impl ByteStream,
-    all_vec: &[char],
-    len: usize,
-    req: &[Vec<char>],
-) -> Result<Option<String>> {
-    let mut sampler = StreamingIndexSampler::new(rng);
-    assemble_random_password_with_sampler(&mut sampler, all_vec, len, req)
-}
-
-fn assemble_random_password_internal<S: ByteStream>(
-    sampler: &mut StreamingIndexSampler<S>,
-    all_vec: &[char],
-    len: usize,
-    req: &[Vec<char>],
-    mut swap_counter: Option<&mut usize>,
-) -> Result<Option<String>> {
-    if all_vec.is_empty() {
-        return Ok(None);
-    }
-
-    let mut need: Vec<char> = Vec::with_capacity(req.len());
-    for set in req {
-        if set.is_empty() {
-            continue;
-        }
-        let index = sampler.next_index(set.len())?;
-        let ch = match set.get(index).copied() {
-            Some(ch) => ch,
-            None => return Ok(None),
-        };
-        need.push(ch);
-    }
-
-    if need.len() > len {
-        return Ok(None);
-    }
-
-    let rest = match len.checked_sub(need.len()) {
-        Some(rest) => rest,
-        None => return Ok(None),
-    };
-    let mut pwd: Zeroizing<Vec<char>> = Zeroizing::new(need);
-
-    for _ in 0..rest {
-        let index = sampler.next_index(all_vec.len())?;
-        let ch = match all_vec.get(index).copied() {
-            Some(ch) => ch,
-            None => return Ok(None),
-        };
-        pwd.push(ch);
-    }
-
-    for i in (1..pwd.len()).rev() {
-        let j = sampler.next_index(i + 1)?;
-        pwd.swap(i, j);
-        if let Some(counter) = swap_counter.as_mut() {
-            **counter += 1;
-        }
-    }
-
-    let out: String = pwd.iter().collect();
-    pwd.zeroize();
-    Ok(Some(out))
 }
 
 struct StreamingIndexSampler<S: ByteStream> {
@@ -550,18 +424,20 @@ impl<S: ByteStream> StreamingIndexSampler<S> {
             None => u64::MAX,
         };
 
-        loop {
+        // Even a defective caller-provided stream must eventually return control.
+        for _ in 0..256 {
             let value = self.fetch_u64()?;
             let candidate = (value & mask) as usize;
             if candidate < max {
                 return Ok(candidate);
             }
         }
+        Err(GenerationError::GenerationFailed)
     }
 
     fn fetch_u64(&mut self) -> Result<u64> {
         const WORD: usize = std::mem::size_of::<u64>();
-        let mut word = [0u8; WORD];
+        let mut word = Zeroizing::new([0u8; WORD]);
         let mut filled = 0;
 
         while filled < WORD {
@@ -579,36 +455,8 @@ impl<S: ByteStream> StreamingIndexSampler<S> {
             filled += take;
         }
 
-        Ok(u64::from_le_bytes(word))
+        Ok(u64::from_le_bytes(*word))
     }
-}
-
-/// # Overview
-/// 指定されたパスワードが十分に強力であるかを確認します。
-/// `zxcvbn` ライブラリを使用してパスワードの強度を評価し、最高評価であるスコア4に達した場合にのみ `true` を返します。
-///
-/// # Arguments
-/// * `pwd`: 評価するパスワード文字列。
-///
-/// # Returns
-/// パスワードが十分に強力であると評価された場合 `true`、そうでない場合 `false` を返します。
-// 将来の拡張用に保持
-#[allow(dead_code)]
-fn is_strong(pwd: &str) -> bool {
-    // 基本的な品質チェックを追加
-    let analysis = analyze_candidate(pwd);
-    if analysis.char_len < MIN_PASSWORD_CHARS {
-        return false;
-    }
-    if validate_password_byte_length(pwd).is_err() {
-        return false;
-    }
-    if analysis.all_same {
-        // 全て同じ文字でないことを確認
-        return false;
-    }
-
-    zxcvbn(pwd, &[]).score() == Score::Four
 }
 
 #[cfg(test)]

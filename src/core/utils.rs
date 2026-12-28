@@ -77,6 +77,28 @@ where
     H: for<'a> FnMut(&'a mut dyn UserInterface, &'a E) -> LocalBoxFuture<'a, ()>,
     E: fmt::Display + 'static,
 {
+    prompt_loop_with_fallible_handler(ui, prompt, parse_fn, move |ui, error| {
+        let future = on_err(ui, error);
+        async move {
+            future.await;
+            Ok(())
+        }
+        .boxed_local()
+    })
+    .await
+}
+
+pub(crate) async fn prompt_loop_with_fallible_handler<T, E, F, H>(
+    ui: &mut dyn UserInterface,
+    prompt: &str,
+    parse_fn: F,
+    mut on_err: H,
+) -> Result<T>
+where
+    F: Fn(&str) -> std::result::Result<T, E>,
+    H: for<'a> FnMut(&'a mut dyn UserInterface, &'a E) -> LocalBoxFuture<'a, Result<()>>,
+    E: fmt::Display + 'static,
+{
     // 入出力の連続失敗に対するガード値。
     const MAX_INPUT_FAILURES: usize = 10;
     // parse の連続失敗に対するガード値。`UserInterface` 実装が EOF 等で
@@ -94,7 +116,7 @@ where
                 state.register_input_failure();
                 let retry_msg = state.retry_message(MAX_INPUT_FAILURES, &e);
 
-                if let Err(_e) = ui.print(&retry_msg).await {}
+                ui.print(&retry_msg).await?;
 
                 if state.input_reached_limit(MAX_INPUT_FAILURES) {
                     return Err(state.input_failure_error(MAX_INPUT_FAILURES, &e));
@@ -106,7 +128,7 @@ where
         match parse_fn(&input) {
             Ok(v) => break Ok(v),
             Err(e) => {
-                on_err(ui, &e).await;
+                on_err(ui, &e).await?;
                 state.register_parse_failure();
                 if state.parse_reached_limit(MAX_PARSE_FAILURES) {
                     return Err(state.parse_failure_error(MAX_PARSE_FAILURES, &e));
@@ -202,13 +224,10 @@ pub async fn ask_user_yes_no(
         None,
     );
 
-    let ans = prompt_loop(ui, message, parse_yes_no_input, {
+    let ans = prompt_loop_with_fallible_handler(ui, message, parse_yes_no_input, {
         move |ui, _error| {
             let msg = invalid_msg.clone();
-            async move {
-                ui.print(&msg).await.ok();
-            }
-            .boxed_local()
+            async move { ui.print(&msg).await }.boxed_local()
         }
     })
     .await?;

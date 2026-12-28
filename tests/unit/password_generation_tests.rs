@@ -7,7 +7,7 @@ use zeroize::{Zeroize, Zeroizing};
 const TEST_STREAM_BLOCK_SIZE: usize = 256;
 
 struct DeterministicOutcome {
-    password: String,
+    password: Zeroizing<String>,
     swap_count: usize,
     bytes_consumed: usize,
 }
@@ -136,8 +136,9 @@ fn run_strength_search_with_clock(
     let all_vec: Vec<char> = "AbCdef0123456789!@#$".chars().collect();
     let req = vec![vec!['A'], vec!['b']];
     let config = StrengthSearchConfig {
-        all_vec: &all_vec,
-        req: &req,
+        all_vec,
+        req,
+        policy: None,
         len: 15,
         timeout_ms,
         min_score,
@@ -149,6 +150,7 @@ fn run_strength_search_with_clock(
         &config,
         evaluator,
         clock,
+        &mut SearchStatus::default(),
     )
 }
 
@@ -165,8 +167,9 @@ fn assemble_random_password_with_rng(
     let stream = DeterministicByteStream::new(rng);
     let mut sampler = StreamingIndexSampler::new(stream);
     let mut swaps = 0usize;
-    let password =
-        assemble_random_password_internal(&mut sampler, all_vec, len, req, Some(&mut swaps))?;
+    let mut workspace = Workspace::new(len)?;
+    let valid = workspace.assemble(&mut sampler, all_vec, len, req, None, Some(&mut swaps))?;
+    let password = valid.then_some(workspace.text);
     let StreamingIndexSampler { stream } = sampler;
 
     Ok(password.map(|password| DeterministicOutcome {
@@ -277,7 +280,7 @@ fn feasibility_empty_all_vec_is_rejected() {
     let all: Vec<char> = vec![];
     let req: Vec<Vec<char>> = vec![];
     let err = validate_charset_feasibility(&all, &req, 16).unwrap_err();
-    matches!(err, GenerationError::GenerationFailed);
+    assert!(matches!(err, GenerationError::GenerationFailed));
 }
 
 #[test]
@@ -290,7 +293,7 @@ fn feasibility_too_many_required_sets_is_rejected() {
         "c".chars().collect(),
     ];
     let err = validate_charset_feasibility(&all, &req, 2).unwrap_err();
-    matches!(err, GenerationError::InvalidLength);
+    assert!(matches!(err, GenerationError::InvalidLength));
 }
 
 #[test]
@@ -299,7 +302,7 @@ fn feasibility_multibyte_only_charset_is_rejected_for_long_password() {
     let all: Vec<char> = "🔥🌊🌟".chars().collect();
     let req: Vec<Vec<char>> = vec![];
     let err = validate_charset_feasibility(&all, &req, 1024).unwrap_err();
-    matches!(err, GenerationError::InvalidCharset(_));
+    assert!(matches!(err, GenerationError::InvalidCharset(_)));
 }
 
 #[test]
@@ -318,7 +321,7 @@ fn feasibility_required_multibyte_overflows_at_extreme_length() {
     let all: Vec<char> = "🔥🌊".chars().collect();
     let req: Vec<Vec<char>> = vec!["a".chars().collect()];
     let err = validate_charset_feasibility(&all, &req, 1024).unwrap_err();
-    matches!(err, GenerationError::InvalidCharset(_));
+    assert!(matches!(err, GenerationError::InvalidCharset(_)));
 }
 
 #[test]
@@ -336,4 +339,131 @@ fn feasibility_boundary_exactly_at_max_passes() {
     let req: Vec<Vec<char>> = vec![];
     // 下限 = 3072 * 1 = 3072 == MAX_PASSWORD_BYTES → OK
     assert!(validate_charset_feasibility(&all, &req, 3072).is_ok());
+}
+
+#[test]
+fn first_candidate_with_zero_estimates_is_retained() -> Result<()> {
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaCha8Rng::from_seed([13; 32]);
+    let evaluator = SequenceEvaluator::new(vec![(0, 0.0)]);
+    let outcome = run_strength_search_with_clock(
+        &mut rng,
+        &SequenceClock::new(vec![Duration::ZERO]),
+        &evaluator,
+        0,
+        4,
+        false,
+    )?;
+    assert_eq!(evaluator.call_count(), 1);
+    assert_eq!(outcome.score, 0);
+    assert_eq!(outcome.entropy_bits, 0.0);
+    assert!(!outcome.reached_target && !outcome.password.is_empty());
+    Ok(())
+}
+
+#[test]
+fn invalid_evaluation_never_returns_a_previous_candidate() {
+    use rand::SeedableRng;
+    for invalid in [
+        (5, 1.0),
+        (4, f64::NAN),
+        (4, f64::INFINITY),
+        (4, f64::NEG_INFINITY),
+        (4, -1.0),
+    ] {
+        let mut rng = rand_chacha::ChaCha8Rng::from_seed([14; 32]);
+        let evaluator = SequenceEvaluator::new(vec![(3, 42.0), invalid]);
+        let clock = SequenceClock::new(vec![
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(10),
+        ]);
+        let result = run_strength_search_with_clock(&mut rng, &clock, &evaluator, 10, 4, false);
+        assert!(matches!(
+            result,
+            Err(GenerationError::StrengthEvaluationError(_))
+        ));
+        assert_eq!(evaluator.call_count(), 2);
+    }
+}
+
+struct LimitedStream(usize);
+impl ByteStream for LimitedStream {
+    fn fill_next_block(&mut self) -> Result<()> {
+        Err(GenerationError::RngFailure("injected failure".into()))
+    }
+    fn remaining_bytes(&self) -> &[u8] {
+        &[0; 256][..self.0]
+    }
+    fn consume(&mut self, n: usize) {
+        self.0 -= n;
+    }
+}
+
+#[test]
+fn rng_failure_clears_partial_work_and_discards_the_best() -> Result<()> {
+    let mut sampler = StreamingIndexSampler::new(LimitedStream(8));
+    let mut workspace = Workspace::new(15)?;
+    let req = vec![vec!['a'], vec!['b']];
+    let result = workspace.assemble(&mut sampler, &['a', 'b'], 15, &req, None, None);
+    assert!(matches!(result, Err(GenerationError::RngFailure(_))));
+    assert!(workspace.chars.is_empty() && workspace.text.is_empty());
+
+    let config = StrengthSearchConfig {
+        all_vec: vec!['a', 'b'],
+        req,
+        policy: None,
+        len: 15,
+        timeout_ms: 10,
+        min_score: 4,
+        strict: false,
+    };
+    // One complete attempt (15 selections, 14 swaps), then a failed second selection.
+    let mut sampler = StreamingIndexSampler::new(LimitedStream(30 * 8));
+    let evaluator = SequenceEvaluator::new(vec![(2, 32.0)]);
+    let result = produce_password_within_time_sync_with_sampler_and_clock(
+        &mut sampler,
+        &config,
+        &evaluator,
+        &SequenceClock::new(vec![Duration::ZERO]),
+        &mut SearchStatus::default(),
+    );
+    assert!(matches!(result, Err(GenerationError::RngFailure(_))));
+    assert_eq!(evaluator.call_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn workspace_reuses_capacity_for_multibyte_characters() -> Result<()> {
+    let mut workspace = Workspace::new(15)?;
+    let buffers = (workspace.chars.as_ptr(), workspace.text.as_ptr());
+    for _ in 0..2 {
+        let mut sampler = StreamingIndexSampler::new(LimitedStream(256));
+        assert!(workspace.assemble(&mut sampler, &['🌊'], 15, &[vec!['🔥']], None, None)?);
+        assert!(workspace.chars.is_empty());
+        assert_eq!(workspace.text.len(), 60);
+        assert_eq!(buffers, (workspace.chars.as_ptr(), workspace.text.as_ptr()));
+        workspace.text.zeroize();
+    }
+    assert!(validate_charset_feasibility(&['界', '🌊'], &[], 1024).is_err());
+    Ok(())
+}
+
+#[test]
+fn rejection_sampling_stops_on_an_unusable_stream() {
+    struct Stuck;
+    impl ByteStream for Stuck {
+        fn fill_next_block(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn remaining_bytes(&self) -> &[u8] {
+            &[u8::MAX; 8]
+        }
+        fn consume(&mut self, _: usize) {}
+    }
+    assert!(matches!(
+        StreamingIndexSampler::new(Stuck).next_index(3),
+        Err(GenerationError::GenerationFailed)
+    ));
 }

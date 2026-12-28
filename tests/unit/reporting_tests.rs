@@ -53,3 +53,59 @@ fn resolve_min_score_falls_back_when_override_invalid_or_missing() {
     assert_eq!(invalid, 2);
     assert_eq!(missing, 2);
 }
+
+#[test]
+fn output_propagates_short_zero_broken_and_flush_errors() -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    use std::process::ExitCode;
+
+    struct Sink {
+        limit: usize,
+        written: usize,
+        fail_flush: bool,
+    }
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.written >= self.limit && self.limit != 0 {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            let n = bytes.len().min(2).min(self.limit);
+            self.written += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        }
+    }
+    let mut writer = Sink {
+        limit: usize::MAX,
+        written: 0,
+        fail_flush: false,
+    };
+    super::write_line(&mut writer, "test")?;
+    assert_eq!(writer.written, 5);
+    for (limit, fail_flush, kind) in [
+        (0, false, ErrorKind::WriteZero),
+        (2, false, ErrorKind::BrokenPipe),
+        (usize::MAX, true, ErrorKind::BrokenPipe),
+    ] {
+        let mut writer = Sink {
+            limit,
+            written: 0,
+            fail_flush,
+        };
+        assert_eq!(
+            super::write_line(&mut writer, "test").unwrap_err().kind(),
+            kind
+        );
+        writer.written = 0;
+        assert_eq!(
+            super::finish_json(&mut writer, &super::Status::default(), 0),
+            ExitCode::FAILURE
+        );
+    }
+    Ok(())
+}
