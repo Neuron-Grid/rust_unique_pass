@@ -38,10 +38,13 @@ pub use core::{ask_user_yes_no, fallback_translation, parse_yes_no_input, prompt
 /// 国際化対応のためのロケールバンドルを初期化します。
 pub use core::{get_translation, initialize_bundle};
 pub use crypto::global_rng::{ByteStream, GlobalRng, GlobalRngStream};
+pub use crypto::{
+    AdditionalProtectionStatus, MemoryLockStatus, MemoryProtection, MemoryProtectionStatus,
+    SecureString, TimingSafeOps, get_global_rng,
+};
 /// 暗号/ユーティリティ系の公開API。
 pub use crypto::{CryptoError, GlobalRngStatistics, RngStatistics, SecureMemory, SecureRng};
 pub use crypto::{MAX_PASSWORD_BYTES, MAX_PASSWORD_CHARS, zxcvbn_entropy_score};
-pub use crypto::{MemoryProtection, SecureString, TimingSafeOps, get_global_rng};
 /// パスワード生成の主要なフローを処理します。
 // `produce_secure_password` is deprecated since 0.11.0. The re-export is kept
 // for source compatibility until the next breaking release.

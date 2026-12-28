@@ -32,7 +32,10 @@ subtle = "2.6.1"
 libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Memory"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+] }
 
 [dev-dependencies]
 rand_chacha = "0.10.1"
