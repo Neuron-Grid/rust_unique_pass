@@ -127,6 +127,123 @@ fn prompts_and_input_errors_are_written_to_stderr() {
 }
 
 #[test]
+fn localized_input_diagnostics_and_warnings_stay_on_stderr() {
+    for (lang, range, warning, retry, terminal) in [
+        (
+            "eng",
+            "between 15 and 1024",
+            "Warning: very weak target score",
+            "attempt",
+            "Failed to read input.",
+        ),
+        (
+            "jpn",
+            "15〜1024文字",
+            "警告",
+            "回目",
+            "入力を読み取れませんでした。",
+        ),
+        (
+            "deu",
+            "zwischen 15 und 1024",
+            "Warnung",
+            "Versuch",
+            "Eingabe konnte nicht gelesen werden.",
+        ),
+    ] {
+        let args = &["-l", lang, "--all"];
+        let invalid = run(&[&args[..], &["--no-prompt", "-p", "14"]].concat(), b"");
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(invalid.stdout.is_empty());
+        assert!(
+            std::str::from_utf8(&invalid.stderr)
+                .unwrap()
+                .contains(range),
+            "{lang}"
+        );
+
+        let weak = run(
+            &[&args[..], &["--no-prompt", "-p", "16", "--min-score", "0"]].concat(),
+            b"",
+        );
+        assert_eq!(weak.status.code(), Some(0));
+        let diagnostic = std::str::from_utf8(&weak.stderr).unwrap();
+        assert!(
+            diagnostic.contains(warning) && diagnostic.replace("(0/1)", "").contains('0'),
+            "{lang}"
+        );
+        assert!(!diagnostic.contains('$'));
+        assert_eq!(
+            std::str::from_utf8(&weak.stdout).unwrap().lines().count(),
+            3
+        );
+
+        for prompt in [&args[..], &["-l", lang, "-p", "16"]] {
+            let eof = run(prompt, b"");
+            assert_eq!(eof.status.code(), Some(1));
+            assert!(eof.stdout.is_empty());
+            let diagnostic = std::str::from_utf8(&eof.stderr).unwrap();
+            assert_eq!(diagnostic.matches(retry).count(), 10, "{lang}");
+            assert!(diagnostic.trim_end().ends_with(terminal), "{lang}");
+            assert!(!diagnostic.contains("stdin reached EOF") && !diagnostic.contains('$'));
+        }
+
+        let quiet = run(
+            &[
+                &args[..],
+                &["--quiet", "--no-prompt", "-p", "16", "--min-score", "1"],
+            ]
+            .concat(),
+            b"",
+        );
+        assert_eq!(quiet.status.code(), Some(0));
+        assert!(quiet.stderr.is_empty());
+        let json = run(&[&args[..], AUTO, &["-p", "14"]].concat(), b"");
+        assert!(json.stdout.is_empty());
+        assert!(status(&json, 1).contains("\"score\":null"));
+    }
+}
+
+#[test]
+fn default_and_explicit_unicode_byte_limits_agree() {
+    for (alphabet, extra, code) in [
+        ("あい🌊", &[][..], 0),
+        ("あい🌊", &["--max-bytes", "3072"], 0),
+        ("あい", &[], 0),
+        ("🌊🌿", &[], 2),
+        ("あい🌊", &["--max-bytes", "3071"], 2),
+        ("あい🌊", &["--exclude-chars", "い"], 2),
+        ("あい🌊", &["--exclude-chars", "🌊"], 0),
+        ("あい", &["--exclude-chars", "あい"], 2),
+    ] {
+        let base = [
+            "--no-prompt",
+            "--quiet",
+            "-p",
+            "1024",
+            "--symbols",
+            "--symbols-set",
+            alphabet,
+        ];
+        let output = run(&[&base[..], extra].concat(), b"");
+        assert_eq!(output.status.code(), Some(code), "{alphabet} {extra:?}");
+        if code != 0 {
+            assert!(output.stdout.is_empty());
+            continue;
+        }
+        assert!(output.stderr.is_empty());
+        let value = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        assert_eq!(value.chars().count(), 1024);
+        assert_eq!(value.len(), 3072);
+        assert!(value.chars().all(|ch| matches!(ch, 'あ' | 'い')));
+        assert!(value.contains('あ') && value.contains('い'));
+    }
+}
+
+#[test]
 fn custom_unicode_symbols_preserve_character_and_byte_lengths() {
     let output = run(
         &[

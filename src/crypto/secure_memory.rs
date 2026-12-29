@@ -347,6 +347,23 @@ mod pages {
             // 解除の成否にかかわらず、続いて Mapping::drop が領域を解放する。
         }
     }
+
+    #[cfg(all(test, windows))]
+    mod windows_tests {
+        use super::*;
+
+        #[test]
+        fn virtual_unlock_reports_an_already_unlocked_range() {
+            let mut mapping = Mapping::new(page_size().expect("Windows page size") + 1)
+                .expect("Windows mapping should be allocated");
+            assert!(mapping.lock(), "VirtualLock should lock the mapping");
+            assert!(mapping.unlock(), "VirtualUnlock should unlock the mapping");
+            assert!(
+                !mapping.unlock(),
+                "VirtualUnlock should fail when the range is already unlocked"
+            );
+        }
+    }
 }
 
 /// インスタンスごとに専用ページを所有する固定長のバッファ。

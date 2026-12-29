@@ -291,6 +291,15 @@ fn required_phase_two_translation_keys_exist_in_all_languages() -> TestResult<()
             "error_invalid_charset",
             "warning_empty_special_chars",
             "warning_best_effort_used",
+            "warning_weak_target_score",
+            "error_input_retry",
+            "error_invalid_request",
+            "error_user_input",
+            "error_io",
+            "error_rng",
+            "error_strength_evaluation",
+            "error_invalid_timeout",
+            "error_entropy",
             "error_target_unmet_strict",
             "error_infeasible_charset",
             "info_strength_line",
@@ -298,6 +307,39 @@ fn required_phase_two_translation_keys_exist_in_all_languages() -> TestResult<()
         ] {
             get_translation(&bundle, key, None)
                 .map_err(|e| format!("{language} translation {key} missing: {e:?}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retry_and_weak_score_translations_format_arguments_in_all_languages() -> TestResult<()> {
+    for language in ["eng", "jpn", "deu"] {
+        let args = RupassArgs::try_parse_from(["rupass", "-l", language])
+            .map_err(|error| format!("parse {language}: {error}"))?;
+        let bundle =
+            initialize_bundle(&args).map_err(|error| format!("{language} bundle: {error:?}"))?;
+        let mut message_args = FluentArgs::new();
+        message_args.set("attempt", 2_i64);
+        message_args.set("maxAttempts", 10_i64);
+        let retry = get_translation(&bundle, "error_input_retry", Some(&message_args))
+            .map_err(|error| format!("{language} retry: {error:?}"))?;
+        assert!(retry.contains('2') && retry.contains("10"), "{language}");
+
+        let mut message_args = FluentArgs::new();
+        message_args.set("score", 0_i64);
+        let warning = get_translation(&bundle, "warning_weak_target_score", Some(&message_args))
+            .map_err(|error| format!("{language} warning: {error:?}"))?;
+        assert!(warning.replace("(0/1)", "").contains('0'), "{language}");
+        if language == "eng" {
+            assert!(retry.contains("attempt"));
+            assert!(warning.contains("Warning: very weak target score"));
+        } else if language == "jpn" {
+            assert!(retry.contains("回目"));
+            assert!(warning.contains("警告"));
+        } else {
+            assert!(retry.contains("Versuch"));
+            assert!(warning.contains("Warnung"));
         }
     }
     Ok(())

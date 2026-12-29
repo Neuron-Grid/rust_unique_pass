@@ -18,7 +18,7 @@ use crate::crypto::global_rng::ByteStream;
 use crate::crypto::secure_memory::SecureString;
 use crate::crypto::zxcvbn_wrapper::zxcvbn_entropy_score;
 use crate::password::password_length::{validate_password_byte_length, validate_password_length};
-use crate::password::policy::Policy;
+use crate::password::policy::{Policy, needs_byte_limit};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -217,6 +217,39 @@ struct Workspace {
     text: Zeroizing<String>,
 }
 
+enum Selection<'a> {
+    Policy(&'a Policy),
+    Shuffle(&'a [char], &'a [Vec<char>]),
+    BudgetedShuffle(&'a [(&'a [char], usize)]),
+}
+
+// The legacy API can require arbitrary sets, including sets outside the free alphabet.
+// Reserve the cheapest suffix before drawing each position, then shuffle as usual.
+fn budgeted_positions<'a>(
+    all: &'a [char],
+    req: &'a [Vec<char>],
+    len: usize,
+) -> Result<Vec<(&'a [char], usize)>> {
+    let minimum = |set: &[char]| set.iter().map(|c| c.len_utf8()).min().unwrap_or(0);
+    let mut positions = Vec::new();
+    positions
+        .try_reserve_exact(len)
+        .map_err(|_| GenerationError::GenerationFailed)?;
+    for set in req.iter().filter(|s| !s.is_empty()) {
+        positions.push((set.as_slice(), minimum(set)));
+    }
+    positions.resize(len, (all, minimum(all)));
+    let mut available = crate::MAX_PASSWORD_BYTES;
+    for (_, width) in positions.iter_mut().rev() {
+        let cost = *width;
+        *width = available;
+        available = available
+            .checked_sub(cost)
+            .ok_or(GenerationError::GenerationFailed)?;
+    }
+    Ok(positions)
+}
+
 fn text_buffer(len: usize) -> Result<Zeroizing<String>> {
     let capacity = len.checked_mul(4).ok_or(GenerationError::InvalidLength)?;
     let mut text = Zeroizing::new(String::new());
@@ -240,32 +273,47 @@ impl Workspace {
     fn assemble<S: ByteStream>(
         &mut self,
         sampler: &mut StreamingIndexSampler<S>,
-        all: &[char],
         len: usize,
-        req: &[Vec<char>],
-        policy: Option<&Policy>,
+        selection: &Selection<'_>,
         mut swaps: Option<&mut usize>,
     ) -> Result<bool> {
         let chars = &mut self.chars;
         let filled = (|| -> Result<()> {
-            if let Some(policy) = policy {
-                policy.fill(chars, |max| sampler.next_index(max))?;
-                if !policy.accepts(chars) {
-                    return Err(GenerationError::GenerationFailed);
-                }
-            } else {
-                for set in req.iter().filter(|set| !set.is_empty()) {
-                    chars.push(set[sampler.next_index(set.len())?]);
-                }
-                while chars.len() < len {
-                    chars.push(all[sampler.next_index(all.len())?]);
-                }
-                for i in (1..chars.len()).rev() {
-                    let j = sampler.next_index(i + 1)?;
-                    chars.swap(i, j);
-                    if let Some(count) = swaps.as_deref_mut() {
-                        *count += 1;
+            match *selection {
+                Selection::Policy(policy) => {
+                    policy.fill(chars, |max| sampler.next_index(max))?;
+                    if !policy.accepts(chars) {
+                        return Err(GenerationError::GenerationFailed);
                     }
+                    return Ok(());
+                }
+                Selection::Shuffle(all, req) => {
+                    for set in req.iter().filter(|set| !set.is_empty()) {
+                        chars.push(set[sampler.next_index(set.len())?]);
+                    }
+                    while chars.len() < len {
+                        chars.push(all[sampler.next_index(all.len())?]);
+                    }
+                }
+                Selection::BudgetedShuffle(positions) => {
+                    let mut used = 0;
+                    for &(set, limit) in positions {
+                        let fits = |c: &&char| used + c.len_utf8() <= limit;
+                        let mut eligible = set.iter().filter(fits);
+                        let index = sampler.next_index(eligible.clone().count())?;
+                        let ch = *eligible
+                            .nth(index)
+                            .ok_or(GenerationError::GenerationFailed)?;
+                        chars.push(ch);
+                        used += ch.len_utf8();
+                    }
+                }
+            }
+            for i in (1..chars.len()).rev() {
+                let j = sampler.next_index(i + 1)?;
+                chars.swap(i, j);
+                if let Some(count) = swaps.as_deref_mut() {
+                    *count += 1;
                 }
             }
             Ok(())
@@ -312,20 +360,17 @@ fn produce_password_within_time_sync_with_sampler_and_clock<S: ByteStream, C: Cl
         .checked_add(Duration::from_millis(config.timeout_ms))
         .ok_or(GenerationError::InvalidTimeout)?;
     let mut workspace = Workspace::new(config.len)?;
+    let selection = match &config.policy {
+        Some(policy) => Selection::Policy(policy),
+        None => Selection::Shuffle(&config.all_vec, &config.req),
+    };
     let mut best: Option<(Zeroizing<String>, CandidateScore)> = None;
     let mut first = true;
 
     // Always allow one attempt. No subsequent evaluation begins after the budget check fails.
     while first || clock.now() < deadline {
         first = false;
-        if workspace.assemble(
-            sampler,
-            &config.all_vec,
-            config.len,
-            &config.req,
-            config.policy.as_ref(),
-            None,
-        )? {
+        if workspace.assemble(sampler, config.len, &selection, None)? {
             let scored = evaluate_candidate(&workspace.text, evaluator)?;
             if scored.score >= config.min_score {
                 status.score = Some(scored.score);
@@ -392,10 +437,17 @@ pub async fn produce_secure_password(
         return Err(GenerationError::InvalidCharset("invalid character".into()));
     }
     validate_charset_feasibility(all_vec, req, len)?;
+    let positions;
+    let selection = if needs_byte_limit(len, all_vec, req) {
+        positions = budgeted_positions(all_vec, req, len)?;
+        Selection::BudgetedShuffle(&positions)
+    } else {
+        Selection::Shuffle(all_vec, req)
+    };
     let mut sampler = StreamingIndexSampler::new(rng);
     let mut workspace = Workspace::new(len)?;
     for _ in 0..MAX_GENERATION_ATTEMPTS {
-        if workspace.assemble(&mut sampler, all_vec, len, req, None, None)?
+        if workspace.assemble(&mut sampler, len, &selection, None)?
             && evaluate_candidate(&workspace.text, &ZxcvbnEvaluator)?.score == MAX_SCORE
         {
             return Ok(workspace.text);

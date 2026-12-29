@@ -528,6 +528,105 @@ async fn public_api_rejects_conflicting_and_invisible_custom_symbols() -> TestRe
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn unicode_byte_limit_preserves_strict_and_rejects_impossible_sets_before_rng()
+-> TestResult<()> {
+    let bundle = mock_bundle()?;
+    let mut ui = MockUI::default();
+    let mut args = validation_args();
+    args.all = false;
+    args.symbols = true;
+    args.password_length = Some(1024);
+    args.min_score = 4;
+    for alphabet in ["あ🌊", "🌊🌿"] {
+        args.symbols_set = Some(alphabet.into());
+        assert!(matches!(
+            generate_password_flow(&mut ui, &bundle, &args, &mut PanicIfUsed).await,
+            Err(GenerationError::InvalidCharset(_))
+        ));
+    }
+    args.symbols_set = Some("あい🌊".into());
+    for score in [3, 4] {
+        let result = generate_password_flow_with_evaluator(
+            &mut ui,
+            &bundle,
+            &args,
+            &FixedEvaluator(score),
+            &mut test_rng(13),
+        )
+        .await;
+        if score < args.min_score {
+            assert!(matches!(result, Err(GenerationError::StrictTargetUnmet)));
+        } else {
+            let report = result.map_err(|_| "feasible strict generation failed")?;
+            let value = password_from(&report)?;
+            assert!(report.reached_target);
+            assert_eq!(value.chars().count(), 1024);
+            assert_eq!(value.len(), 3072);
+            assert!(value.chars().all(|ch| matches!(ch, 'あ' | 'い')));
+        }
+    }
+    assert!(ui.outputs.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(deprecated)]
+async fn legacy_unicode_budget_keeps_independent_required_positions() -> TestResult<()> {
+    struct Bounded(DeterministicByteStream, usize);
+    impl ByteStream for Bounded {
+        fn fill_next_block(&mut self) -> Result<()> {
+            self.1 = self
+                .1
+                .checked_sub(1)
+                .ok_or(GenerationError::RngFailure("test bound".into()))?;
+            self.0.fill_next_block()
+        }
+        fn remaining_bytes(&self) -> &[u8] {
+            self.0.remaining_bytes()
+        }
+        fn consume(&mut self, n: usize) {
+            self.0.consume(n);
+        }
+    }
+    let alphabet = ['あ', 'い', '🌊'];
+    for req in [
+        vec![alphabet.to_vec()],
+        vec![
+            vec!['う', '🌿'],
+            vec![],
+            vec!['え'],
+            vec!['え'],
+            vec!['お'],
+            vec!['か'],
+        ],
+    ] {
+        let mut stream = Bounded(test_rng(13), 128);
+        let value = rust_unique_pass::produce_secure_password(&mut stream, &alphabet, 1024, &req)
+            .await
+            .map_err(|_| "feasible legacy generation failed")?;
+        assert_eq!(value.chars().count(), 1024);
+        assert_eq!(value.len(), 3072);
+        assert!(value.contains('あ') && value.contains('い'));
+        assert!(!value.contains(['🌿', '🌊']));
+        if req.len() > 1 {
+            assert_eq!(value.matches('え').count(), 2);
+            assert!(['う', 'お', 'か'].iter().all(|&ch| value.contains(ch)));
+        }
+        assert_eq!(rust_unique_pass::zxcvbn_entropy_score(&value)?.1, 4);
+    }
+    let mut stream = Bounded(test_rng(13), 128);
+    let req = [vec!['é'], vec!['🌿']];
+    let value = rust_unique_pass::produce_secure_password(&mut stream, &alphabet, 1024, &req)
+        .await
+        .map_err(|_| "legacy generation dropped a required four-byte symbol")?;
+    assert!(value.contains('é') && value.contains('🌿'));
+    assert_eq!(value.chars().count(), 1024);
+    assert_eq!(value.len(), 3072);
+    assert_eq!(rust_unique_pass::zxcvbn_entropy_score(&value)?.1, 4);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn public_api_keeps_explicit_symbols_when_all_is_selected() -> TestResult<()> {
     let bundle = mock_bundle()?;
     let mut ui = MockUI::default();

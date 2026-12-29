@@ -168,7 +168,12 @@ fn assemble_random_password_with_rng(
     let mut sampler = StreamingIndexSampler::new(stream);
     let mut swaps = 0usize;
     let mut workspace = Workspace::new(len)?;
-    let valid = workspace.assemble(&mut sampler, all_vec, len, req, None, Some(&mut swaps))?;
+    let valid = workspace.assemble(
+        &mut sampler,
+        len,
+        &Selection::Shuffle(all_vec, req),
+        Some(&mut swaps),
+    )?;
     let password = valid.then_some(workspace.text);
     let StreamingIndexSampler { stream } = sampler;
 
@@ -406,7 +411,24 @@ fn rng_failure_clears_partial_work_and_discards_the_best() -> Result<()> {
     let mut sampler = StreamingIndexSampler::new(LimitedStream(8));
     let mut workspace = Workspace::new(15)?;
     let req = vec![vec!['a'], vec!['b']];
-    let result = workspace.assemble(&mut sampler, &['a', 'b'], 15, &req, None, None);
+    let result = workspace.assemble(
+        &mut sampler,
+        15,
+        &Selection::Shuffle(&['a', 'b'], &req),
+        None,
+    );
+    assert!(matches!(result, Err(GenerationError::RngFailure(_))));
+    assert!(workspace.chars.is_empty() && workspace.text.is_empty());
+
+    let mut sampler = StreamingIndexSampler::new(LimitedStream(8));
+    let mut workspace = Workspace::new(1024)?;
+    let positions = budgeted_positions(&['あ', 'い', '🌊'], &[], 1024)?;
+    let result = workspace.assemble(
+        &mut sampler,
+        1024,
+        &Selection::BudgetedShuffle(&positions),
+        None,
+    );
     assert!(matches!(result, Err(GenerationError::RngFailure(_))));
     assert!(workspace.chars.is_empty() && workspace.text.is_empty());
 
@@ -440,7 +462,12 @@ fn workspace_reuses_capacity_for_multibyte_characters() -> Result<()> {
     let buffers = (workspace.chars.as_ptr(), workspace.text.as_ptr());
     for _ in 0..2 {
         let mut sampler = StreamingIndexSampler::new(LimitedStream(256));
-        assert!(workspace.assemble(&mut sampler, &['🌊'], 15, &[vec!['🔥']], None, None)?);
+        assert!(workspace.assemble(
+            &mut sampler,
+            15,
+            &Selection::Shuffle(&['🌊'], &[vec!['🔥']]),
+            None
+        )?);
         assert!(workspace.chars.is_empty());
         assert_eq!(workspace.text.len(), 60);
         assert_eq!(buffers, (workspace.chars.as_ptr(), workspace.text.as_ptr()));

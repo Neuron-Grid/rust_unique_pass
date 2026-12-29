@@ -1,5 +1,6 @@
 use super::{parse_test_min_score_override, resolve_min_score_from_override};
 use crate::cli::RupassArgs;
+use crate::{GenerationError, format_generation_error, initialize_bundle};
 
 fn args_with_min_score(min_score: u8) -> RupassArgs {
     RupassArgs {
@@ -52,6 +53,33 @@ fn resolve_min_score_falls_back_when_override_invalid_or_missing() {
     let missing = resolve_min_score_from_override(&args, None);
     assert_eq!(invalid, 2);
     assert_eq!(missing, 2);
+}
+
+#[test]
+fn cli_generation_errors_use_selected_language_without_external_details() {
+    for language in ["eng", "jpn", "deu"] {
+        let args = clap::Parser::try_parse_from(["rupass", "-l", language]).unwrap();
+        let bundle = initialize_bundle(&args).unwrap();
+        for error in [
+            GenerationError::InputFailure("SAMPLE_MARKER".into()),
+            GenerationError::IoError(std::io::Error::other("SAMPLE_MARKER")),
+            GenerationError::RngFailure("SAMPLE_MARKER".into()),
+            GenerationError::StrengthEvaluationError("SAMPLE_MARKER".into()),
+            GenerationError::TranslationMissing("SAMPLE_MARKER".into()),
+            GenerationError::InvalidCharset("SAMPLE_MARKER".into()),
+        ] {
+            let message = format_generation_error(&error, &args, &bundle, 4);
+            assert!(!message.is_empty() && !message.contains("SAMPLE_MARKER"));
+        }
+        let invalid = format_generation_error(&GenerationError::InvalidInput, &args, &bundle, 4);
+        assert_eq!(invalid.lines().count(), 1, "{language}");
+    }
+    let empty = fluent::FluentBundle::new(vec![]);
+    let args = args_with_min_score(4);
+    assert_eq!(
+        format_generation_error(&GenerationError::InvalidLength, &args, &empty, 4),
+        "Invalid password length"
+    );
 }
 
 #[test]

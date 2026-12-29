@@ -63,7 +63,14 @@ impl Warning {
     pub(crate) fn to_message(&self, bundle: &FluentBundle<FluentResource>) -> String {
         match self {
             Warning::WeakTargetScore(score) => {
-                format!("Warning: very weak target score {} requested (0/1)", score)
+                let mut args = FluentArgs::new();
+                args.set("score", *score as i64);
+                fallback_translation(
+                    bundle,
+                    "warning_weak_target_score",
+                    &format!("Warning: very weak target score {score} requested (0/1)"),
+                    Some(&args),
+                )
             }
             Warning::BestEffort {
                 target_score,

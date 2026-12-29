@@ -69,6 +69,21 @@ pub(crate) struct Policy {
     len: usize,
 }
 
+// The shuffle path draws once per nonempty required set, then from the full alphabet.
+pub(super) fn needs_byte_limit(len: usize, all: &[char], req: &[Vec<char>]) -> bool {
+    if len <= crate::MAX_PASSWORD_BYTES / 4 {
+        return false;
+    }
+    let widest = |set: &[char]| set.iter().map(|c| c.len_utf8()).max().unwrap_or(0);
+    let mut free = len;
+    let mut bytes = 0;
+    for set in req.iter().filter(|s| !s.is_empty()) {
+        free = free.saturating_sub(1);
+        bytes += widest(set);
+    }
+    bytes + free * widest(all) > crate::MAX_PASSWORD_BYTES
+}
+
 impl PolicyArgs {
     pub(crate) fn prepare(
         &self,
@@ -113,6 +128,7 @@ impl PolicyArgs {
         if !constrained.contains(&true)
             && self.max_bytes.is_none()
             && self.max_consecutive.is_none()
+            && !needs_byte_limit(len, all, req)
         {
             return Ok(None);
         }
@@ -455,6 +471,67 @@ mod tests {
         let mut out = Vec::with_capacity(15);
         policy.fill(&mut out, |_| Ok(0))?;
         assert!(policy.accepts(&out));
+        Ok(())
+    }
+
+    #[test]
+    fn default_byte_limit_only_changes_at_risk_alphabets() -> Result<()> {
+        for (len, alphabet, exclude, limited) in [
+            (1024, "ab", None, false),
+            (1024, "あい", None, false),
+            (768, "あい🌊", None, false),
+            (769, "あい🌊", None, true),
+            (1023, "あい🌊", None, true),
+            (1024, "あい🌊", None, true),
+            (1024, "あい🌊", Some("🌊"), false),
+        ] {
+            let mut all: Vec<_> = alphabet.chars().collect();
+            let mut req = [all.clone()];
+            let options = PolicyArgs {
+                exclude_chars: exclude.map(str::to_owned),
+                ..args()
+            };
+            let policy = options.prepare(len, &mut all, &mut req, &[3])?;
+            assert_eq!(policy.is_some(), limited, "len={len}");
+            if let Some(policy) = policy {
+                let mut out = Vec::with_capacity(len);
+                policy.fill(&mut out, |n| Ok(n - 1))?;
+                assert_eq!(out.len(), len);
+                assert!(out.iter().all(|c| all.contains(c)));
+                assert!(out.windows(2).any(|w| w[0] != w[1]));
+                assert_eq!(out.contains(&'🌊'), len < 1024);
+                assert!(
+                    out.iter().map(|c| c.len_utf8()).sum::<usize>() <= crate::MAX_PASSWORD_BYTES
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_width_budget_reserves_required_classes() -> Result<()> {
+        for max_bytes in [None, Some(3071), Some(3072)] {
+            let options = PolicyArgs {
+                max_bytes,
+                ..args()
+            };
+            let mut all = vec!['1', 'é', 'あ', '🌊'];
+            let mut req = [vec!['1'], vec!['é', 'あ', '🌊']];
+            let policy = options.prepare(1024, &mut all, &mut req, &[0, 3])?.unwrap();
+            let mut out = Vec::with_capacity(1024);
+            policy.fill(&mut out, |n| Ok(n - 1))?;
+            assert_eq!(out.len(), 1024);
+            assert!(out.contains(&'1') && out.contains(&'🌊'));
+            assert!(out.iter().all(|c| all.contains(c)));
+            assert!(out.iter().map(|c| c.len_utf8()).sum::<usize>() <= max_bytes.unwrap_or(3072));
+        }
+        let mut all = vec!['1', 'A', '🌊'];
+        let mut req = [vec!['1'], vec!['A'], vec!['🌊']];
+        assert!(
+            args()
+                .prepare(769, &mut all, &mut req, &[0, 1, 3])?
+                .is_none()
+        );
         Ok(())
     }
 

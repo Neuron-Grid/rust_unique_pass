@@ -87,7 +87,7 @@ is `rupass`.
 
 ### Rust API and generation
 
-Public generation functions also require `timeout_ms` in 10–3,600,000 and `min_score` in 0–4. The default path selects required and remaining characters and applies a Fisher–Yates shuffle. Explicit minimum counts, endpoints, run limits or byte limits select each character from choices that leave a feasible suffix. There is no guarantee of uniformity across complete strings. Search makes at least one attempt. The time budget does not interrupt an evaluation in progress.
+Public generation functions also require `timeout_ms` in 10–3,600,000 and `min_score` in 0–4. The usual path selects required and remaining characters and applies a Fisher–Yates shuffle. When a candidate could exceed the default 3072-byte limit, or minimum counts, endpoints, run limits, or an explicit byte limit are set, each character is selected from choices that leave a feasible suffix. There is no guarantee of uniformity across complete strings. Search makes at least one attempt. The time budget does not interrupt an evaluation in progress. The deprecated `produce_secure_password` also enforces the 3072-byte limit while preserving required character sets and the score-4 requirement.
 
 ## Security & Scope
 
@@ -106,8 +106,8 @@ Public generation functions also require `timeout_ms` in 10–3,600,000 and `min
 | Code | Meaning |
 | :-- | :-- |
 | `0` | Success. |
-| `1` | Other runtime error, including runtime length and timeout validation errors. |
-| `2` | CLI argument parsing or character-set and policy validation error. |
+| `1` | No character set selected (`NoCharacterSet`), runtime length or timeout validation error, or another runtime error. |
+| `2` | CLI argument parsing error or character-set and policy validation error (`InvalidCharset`), including an empty set after exclusions or infeasible constraints. |
 | `3` | Target score not reached with `--strict` or `--automation`. |
 
 ### Memory-protection scope

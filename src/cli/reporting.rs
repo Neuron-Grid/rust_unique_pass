@@ -248,93 +248,64 @@ pub fn build_report_output<'a>(
     Ok(ReportOutput { stdout, stderr })
 }
 
-/// CLI 向けエラーメッセージの種別
-enum UserFacingError {
-    StrictTargetUnmet {
-        min_score: u8,
-        timeout_ms: u64,
-        quiet: bool,
-    },
-    NoCharacterSet,
-    InvalidCharset,
-    Other(String),
-}
-
-impl UserFacingError {
-    fn from_generation_error(err: &GenerationError, args: &RupassArgs, min_score: u8) -> Self {
-        match err {
-            GenerationError::StrictTargetUnmet => UserFacingError::StrictTargetUnmet {
-                min_score,
-                timeout_ms: args.timeout_ms,
-                quiet: args.quiet,
-            },
-            GenerationError::NoCharacterSet => UserFacingError::NoCharacterSet,
-            GenerationError::InvalidCharset(_) => UserFacingError::InvalidCharset,
-            GenerationError::StrengthEvaluationError(_) => {
-                UserFacingError::Other("Password strength evaluation failed.".into())
-            }
-            GenerationError::RngFailure(_) => {
-                UserFacingError::Other("Random generation failed.".into())
-            }
-            GenerationError::InputFailure(_) => {
-                UserFacingError::Other("Failed to read input.".into())
-            }
-            GenerationError::IoError(_) => UserFacingError::Other("Input/output failed.".into()),
-            _ => UserFacingError::Other(err.to_string()),
-        }
-    }
-
-    fn to_message(&self, bundle: &FluentBundle<FluentResource>) -> String {
-        match self {
-            UserFacingError::StrictTargetUnmet {
-                min_score,
-                timeout_ms,
-                quiet,
-            } => {
-                let default_msg = format!(
-                    "Error: Could not reach target score {} within {} ms.",
-                    min_score, timeout_ms
-                );
-                if *quiet {
-                    return default_msg;
-                }
-                let mut eargs = FluentArgs::new();
-                eargs.set("targetScore", *min_score as i64);
-                eargs.set("budgetMs", *timeout_ms as i64);
-                fallback_translation(
-                    bundle,
-                    "error_target_unmet_strict",
-                    &default_msg,
-                    Some(&eargs),
-                )
-            }
-            UserFacingError::NoCharacterSet => fallback_translation(
-                bundle,
-                "error_no_charset_selected",
-                "Error: No character set selected.",
-                None,
-            ),
-            UserFacingError::InvalidCharset => fallback_translation(
-                bundle,
-                "error_invalid_charset",
-                "Invalid character set or policy.",
-                None,
-            ),
-            UserFacingError::Other(msg) => msg.clone(),
-        }
-    }
-}
-
 /// # Overview
-/// 生成エラーを CLI 向けメッセージに変換します。
+/// 生成エラーを CLI 向けメッセージに変換します。外部エラーの詳細は表示しません。
 pub fn format_generation_error(
     err: &GenerationError,
     args: &RupassArgs,
     bundle: &FluentBundle<FluentResource>,
     min_score: u8,
 ) -> String {
-    let user_error = UserFacingError::from_generation_error(err, args, min_score);
-    user_error.to_message(bundle)
+    let (key, fallback) = match err {
+        GenerationError::StrictTargetUnmet => {
+            let timeout_ms = args.timeout_ms;
+            let default_msg =
+                format!("Error: Could not reach target score {min_score} within {timeout_ms} ms.");
+            if args.quiet {
+                return default_msg;
+            }
+            let mut eargs = FluentArgs::new();
+            eargs.set("targetScore", min_score as i64);
+            eargs.set("budgetMs", timeout_ms as i64);
+            return fallback_translation(
+                bundle,
+                "error_target_unmet_strict",
+                &default_msg,
+                Some(&eargs),
+            );
+        }
+        GenerationError::NoCharacterSet => (
+            "error_no_charset_selected",
+            "Error: No character set selected.",
+        ),
+        GenerationError::InvalidCharset(_) => {
+            ("error_invalid_charset", "Invalid character set or policy.")
+        }
+        GenerationError::InvalidLength => ("error_password_too_short", "Invalid password length"),
+        GenerationError::InvalidTimeout => ("error_invalid_timeout", "Invalid timeout value"),
+        GenerationError::InvalidInput => (
+            "error_invalid_request",
+            "Interaction cancelled or invalid input.",
+        ),
+        GenerationError::UnsupportedLanguage
+        | GenerationError::TranslationMissing(_)
+        | GenerationError::ResourceParseError => {
+            ("error_bundle_load", "Could not load translation package.")
+        }
+        GenerationError::EntropyError(_) => (
+            "error_entropy",
+            "Failed to gather entropy from the operating system.",
+        ),
+        GenerationError::StrengthEvaluationError(_) => (
+            "error_strength_evaluation",
+            "Password strength evaluation failed.",
+        ),
+        GenerationError::RngFailure(_) => ("error_rng", "Random generation failed."),
+        GenerationError::InputFailure(_) => ("error_user_input", "Failed to read input."),
+        GenerationError::IoError(_) => ("error_io", "Input/output failed."),
+        GenerationError::GenerationFailed => ("error_generation", "Password generation failed"),
+    };
+    fallback_translation(bundle, key, fallback, None)
 }
 
 // 本番経路では、常にCLI引数の値を使用する。

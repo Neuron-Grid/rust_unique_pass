@@ -8,11 +8,19 @@ error_invalid_input = "Invalid input.
 error_invalid_number = "Please enter a valid number."
 error_password_too_short = "Password length must be between 15 and 1024 characters."
 error_invalid_charset = "Error: The selected character set or password policy is invalid."
-error_user_input = "Failed to read line of user."
+error_user_input = "Failed to read input."
+error_invalid_request = "Interaction cancelled or invalid input."
 error_parse = "Failed to parse."
 read_error = "Read error"
 error_bundle_load = "Could not load translation package."
 error_generation = "Error generating password."
+error_io = "Input/output failed."
+error_rng = "Random generation failed."
+error_strength_evaluation = "Password strength evaluation failed."
+error_invalid_timeout = "Invalid timeout value."
+error_entropy = "Failed to gather entropy from the operating system."
+error_input_retry = "Failed to read input (attempt { $attempt }/{ $maxAttempts })."
+warning_weak_target_score = "Warning: very weak target score { $score } requested (0/1)"
 
 # Questions and prompts
 error_no_charset_selected  = "Error: No character set selected.

@@ -8,11 +8,19 @@ error_invalid_input = "Ungültige Eingabe.
 error_invalid_number = "Bitte geben Sie eine gültige Nummer ein."
 error_password_too_short = "Die Passwortlänge muss zwischen 15 und 1024 Zeichen liegen."
 error_invalid_charset = "Fehler: Der ausgewählte Zeichensatz oder die Passwortrichtlinie ist ungültig."
-error_user_input = "Zeile des Benutzers konnte nicht gelesen werden."
+error_user_input = "Eingabe konnte nicht gelesen werden."
+error_invalid_request = "Vorgang abgebrochen oder ungültige Eingabe."
 error_parse = "Parsen fehlgeschlagen."
 read_error = "Konnte nicht geladen werden."
 error_bundle_load = "Übersetzungsbündel konnte nicht geladen werden."
 error_generation = "Fehler bei der Generierung des Passworts."
+error_io = "Ein-/Ausgabefehler."
+error_rng = "Zufallszahlengenerierung fehlgeschlagen."
+error_strength_evaluation = "Bewertung der Passwortstärke fehlgeschlagen."
+error_invalid_timeout = "Ungültiger Timeout-Wert."
+error_entropy = "Entropie konnte nicht vom Betriebssystem bezogen werden."
+error_input_retry = "Eingabe konnte nicht gelesen werden (Versuch { $attempt } von { $maxAttempts })."
+warning_weak_target_score = "Warnung: Sehr niedriger Zielwert { $score } angefordert (0/1)"
 
 # Questions and prompts
 error_no_charset_selected  = "Fehler: Kein Zeichensatz ausgewählt.

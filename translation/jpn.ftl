@@ -6,7 +6,8 @@
 error_invalid_input = "無効な入力です。
  yまたはnを入力してください。
  「はい」か「いいえ」でも良いです。"
-error_user_input = "ユーザーからの行の読み込みに失敗しました。"
+error_user_input = "入力を読み取れませんでした。"
+error_invalid_request = "操作がキャンセルされたか、入力が無効です。"
 error_invalid_number = "有効な数値を入力してください。"
 error_bundle_load = "翻訳バンドルのロードに失敗しました。"
 read_error = "読み込みに失敗しました。"
@@ -14,6 +15,13 @@ error_parse = "解析に失敗しました。"
 error_password_too_short = "パスワードの長さは15〜1024文字である必要があります。"
 error_invalid_charset = "エラー: 選択した文字集合またはパスワードポリシーが無効です。"
 error_generation = "パスワードの生成時にエラーが発生しました。"
+error_io = "入出力に失敗しました。"
+error_rng = "乱数生成に失敗しました。"
+error_strength_evaluation = "パスワード強度の評価に失敗しました。"
+error_invalid_timeout = "タイムアウト値が無効です。"
+error_entropy = "OS からのエントロピー取得に失敗しました。"
+error_input_retry = "入力に失敗しました（{ $maxAttempts }回中{ $attempt }回目）。"
+warning_weak_target_score = "警告: 非常に弱い目標スコア { $score } が指定されました (0/1)"
 
 # 質問とプロンプト
 error_no_charset_selected = "エラー: 文字セットが選択されていません。
