@@ -1,4 +1,29 @@
-use {crate::password::password_generation::MAX_TIMEOUT_MS, clap::Parser};
+use crate::password::password_generation::{MAX_SCORE, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS};
+use crate::password::policy::PolicyArgs;
+use clap::Parser;
+
+// Keep the public struct usable in downstream struct literals.
+#[derive(Parser)]
+#[command(about = "Generate a password locally.")]
+pub(crate) struct CliOptions {
+    #[command(flatten)]
+    pub args: RupassArgs,
+    #[command(flatten)]
+    pub policy: PolicyArgs,
+    /// Require the target score, skip prompts and write only the password.
+    #[arg(long)]
+    pub automation: bool,
+    /// Write one secret-free JSON status to stderr.
+    #[arg(long, requires = "automation")]
+    pub status_json: bool,
+    /// Send the password only to an inherited writable descriptor (>= 3).
+    #[cfg(unix)]
+    #[arg(long, requires = "automation", value_parser = clap::value_parser!(i32).range(3..))]
+    pub output_fd: Option<i32>,
+    /// Require OS core dump exclusion for the final password.
+    #[arg(long)]
+    pub require_no_dump: bool,
+}
 
 /// `--symbols-set` に対する CLI 層のハード上限 (文字数)。
 ///
@@ -25,33 +50,32 @@ pub const SYMBOLS_SET_MAX_BYTES: usize = 256;
 /// この関数は CLI 引数経路と対話経路の双方から呼び出され、
 /// 単一の真実の源泉として検証ロジックを共有する。
 pub(crate) fn parse_symbols_set(raw: &str) -> std::result::Result<String, String> {
-    if raw.is_empty() {
-        return Err("symbols-set must not be empty".to_string());
+    validate_symbols_set(raw)?;
+    Ok(raw.to_owned())
+}
+
+pub(crate) fn validate_symbols_set(raw: &str) -> Result<(), String> {
+    if raw.is_empty()
+        || raw.len() > SYMBOLS_SET_MAX_BYTES
+        || raw.chars().count() > SYMBOLS_SET_MAX_CHARS
+    {
+        return Err("symbols-set requires 1..=128 characters and at most 256 bytes".into());
     }
-    let char_len = raw.chars().count();
-    if char_len > SYMBOLS_SET_MAX_CHARS {
-        return Err(format!(
-            "symbols-set character length {} exceeds hard cap {} (CLI DoS guard)",
-            char_len, SYMBOLS_SET_MAX_CHARS
-        ));
+    if raw.chars().any(forbidden_symbol) {
+        return Err("symbols-set contains a control, formatting or invisible character".into());
     }
-    if raw.len() > SYMBOLS_SET_MAX_BYTES {
-        return Err(format!(
-            "symbols-set byte length {} exceeds hard cap {} (CLI DoS guard)",
-            raw.len(),
-            SYMBOLS_SET_MAX_BYTES
-        ));
-    }
-    // 制御文字 (ANSI エスケープシーケンス等を含む) を拒否する。
-    // `char::is_control()` は C0/C1 制御文字 (LF/CR/TAB/ESC/BEL/NUL 等) を
-    // 一括で検出し、通常の記号・スペース・多国語印字可能文字は通過させる。
-    if let Some((pos, c)) = raw.char_indices().find(|(_, c)| c.is_control()) {
-        return Err(format!(
-            "symbols-set contains control character at byte {} (code point U+{:04X})",
-            pos, c as u32
-        ));
-    }
-    Ok(raw.to_string())
+    Ok(())
+}
+
+// UCD 16.0 Cf, Default_Ignorable_Code_Point, Zl and Zp. Each scalar is sampled independently.
+pub(crate) fn forbidden_symbol(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+        0xad | 0x34f | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 |
+        0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x200b..=0x200f |
+        0x2028..=0x202e | 0x2060..=0x206f | 0x3164 | 0xfe00..=0xfe0f | 0xfeff |
+        0xffa0 | 0xfff0..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f |
+        0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff)
 }
 
 /// # Overview
@@ -59,7 +83,8 @@ pub(crate) fn parse_symbols_set(raw: &str) -> std::result::Result<String, String
 /// `clap` クレートを使用して引数をパースします。
 
 #[derive(Parser, Debug, PartialEq)]
-#[command(about = "Command-line options for rupass.")]
+#[command(about = "Command-line options for rupass.",
+    group(clap::ArgGroup::new("with_symbols").args(["all","symbols"]).multiple(true)))]
 pub struct RupassArgs {
     // 設定言語を指定する
     #[clap(
@@ -188,9 +213,9 @@ pub struct RupassArgs {
     #[clap(
         long = "symbols-set",
         value_name = "SYMBOLS_SET",
-        help = "Custom set of symbols to use with --symbols (non-empty string).\
+        help = "Custom symbols for --symbols or --all (non-empty string).\
             \nHard caps: 128 chars / 256 bytes (CLI DoS guard).",
-        requires = "symbols",
+        requires = "with_symbols",
         conflicts_with = "no_symbols",
         value_parser = parse_symbols_set
     )]
@@ -202,7 +227,7 @@ pub struct RupassArgs {
         alias = "budget-ms",
         value_name = "TIMEOUT_MS",
         default_value_t = 150u64,
-        value_parser = clap::value_parser!(u64).range(10..=MAX_TIMEOUT_MS),
+        value_parser = clap::value_parser!(u64).range(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS),
         help = "Time budget in milliseconds for strength search.\
             \nAlias: --budget-ms.\
             \nMust be between 10 and 3600000. Default: 150"
@@ -214,7 +239,7 @@ pub struct RupassArgs {
         long = "min-score",
         value_name = "MIN_SCORE",
         default_value_t = 4u8,
-        value_parser = clap::value_parser!(u8).range(0..=4),
+        value_parser = clap::value_parser!(u8).range(0..=i64::from(MAX_SCORE)),
         help = "Target zxcvbn score for early stop (0..=4). Default: 4"
     )]
     pub min_score: u8,
@@ -229,7 +254,7 @@ pub struct RupassArgs {
     // 強度行の表示
     #[clap(
         long = "show-strength",
-        help = "Show strength line (score/entropy) on success"
+        help = "Show strength line (score/log2 estimated guesses) on success"
     )]
     pub show_strength: bool,
 

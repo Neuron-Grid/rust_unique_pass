@@ -252,13 +252,96 @@ fn test_jpn_translation_error_message() -> TestResult<()> {
     };
 
     let bundle = initialize_bundle(&args).map_err(|e| format!("bundle init failed: {e:?}"))?;
-    // jpn.ftl は "error_password_too_short" = "パスワードは15文字以上を推奨します。" など
     let too_short = get_translation(&bundle, "error_password_too_short", None)
         .map_err(|e| format!("translation failed: {e:?}"))?;
     assert!(
-        too_short.contains("パスワードは15文字以上を推奨します。"),
-        "Japanese short password error message should match"
+        too_short.contains("15〜1024文字"),
+        "Japanese password length message should state the supported range"
     );
+    Ok(())
+}
+
+#[test]
+fn required_phase_two_translation_keys_exist_in_all_languages() -> TestResult<()> {
+    for language in ["eng", "jpn", "deu"] {
+        let args = RupassArgs {
+            language: Some(language.to_string()),
+            password_length: None,
+            all: false,
+            no_prompt: false,
+            numbers: false,
+            no_numbers: false,
+            uppercase: false,
+            no_uppercase: false,
+            lowercase: false,
+            no_lowercase: false,
+            symbols: false,
+            no_symbols: false,
+            symbols_set: None,
+            timeout_ms: 150,
+            min_score: 4,
+            strict: false,
+            show_strength: false,
+            quiet: false,
+        };
+        let bundle = initialize_bundle(&args)
+            .map_err(|e| format!("{language} bundle init failed: {e:?}"))?;
+        for key in [
+            "error_password_too_short",
+            "error_invalid_charset",
+            "warning_empty_special_chars",
+            "warning_best_effort_used",
+            "warning_weak_target_score",
+            "error_input_retry",
+            "error_invalid_request",
+            "error_user_input",
+            "error_io",
+            "error_rng",
+            "error_strength_evaluation",
+            "error_invalid_timeout",
+            "error_entropy",
+            "error_target_unmet_strict",
+            "error_infeasible_charset",
+            "info_strength_line",
+            "info_strength_line_evaluated",
+        ] {
+            get_translation(&bundle, key, None)
+                .map_err(|e| format!("{language} translation {key} missing: {e:?}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retry_and_weak_score_translations_format_arguments_in_all_languages() -> TestResult<()> {
+    for language in ["eng", "jpn", "deu"] {
+        let args = RupassArgs::try_parse_from(["rupass", "-l", language])
+            .map_err(|error| format!("parse {language}: {error}"))?;
+        let bundle =
+            initialize_bundle(&args).map_err(|error| format!("{language} bundle: {error:?}"))?;
+        let mut message_args = FluentArgs::new();
+        message_args.set("attempt", 2_i64);
+        message_args.set("maxAttempts", 10_i64);
+        let retry = get_translation(&bundle, "error_input_retry", Some(&message_args))
+            .map_err(|error| format!("{language} retry: {error:?}"))?;
+        assert!(retry.contains('2') && retry.contains("10"), "{language}");
+
+        let mut message_args = FluentArgs::new();
+        message_args.set("score", 0_i64);
+        let warning = get_translation(&bundle, "warning_weak_target_score", Some(&message_args))
+            .map_err(|error| format!("{language} warning: {error:?}"))?;
+        assert!(warning.replace("(0/1)", "").contains('0'), "{language}");
+        if language == "eng" {
+            assert!(retry.contains("attempt"));
+            assert!(warning.contains("Warning: very weak target score"));
+        } else if language == "jpn" {
+            assert!(retry.contains("回目"));
+            assert!(warning.contains("警告"));
+        } else {
+            assert!(retry.contains("Versuch"));
+            assert!(warning.contains("Warnung"));
+        }
+    }
     Ok(())
 }
 

@@ -13,6 +13,11 @@ fn invalid_charset_exit_code_is_2() {
 }
 
 #[test]
+fn no_character_set_exit_code_is_1() {
+    assert_eq!(exit_code_for_error(&GenerationError::NoCharacterSet), 1);
+}
+
+#[test]
 fn other_errors_exit_code_is_1() {
     let err = GenerationError::GenerationFailed;
     assert_eq!(exit_code_for_error(&err), 1);

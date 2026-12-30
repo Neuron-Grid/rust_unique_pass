@@ -12,243 +12,433 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License. */
 
-/// # Secure Memory モジュール
-/// 本モジュールはパスワードや秘密鍵などの機密データを安全にメモリ上で管理するための各種型・関数を提供します。
-/// - メモリロック（mlock/VirtualLock）によるスワップ防止
-/// - コアダンプ除外（Linux madvise）
-/// - 自動ゼロ化（drop時）
-/// - セキュアなバッファ・文字列型
-/// ## セキュリティ設計方針
-/// - 機密データは常にロック・ゼロ化・除外処理を徹底
-/// - OSごとの最適な保護APIを利用
-/// - エラー時は詳細な情報を返却
-///
+//! インスタンスごとに専用ページを確保し、必要な保護が成功してから公開する。
+//! 入力元や出力先など、この領域の外にあるコピーは保護対象外。
+
 use super::{CryptoError, CryptoResult};
-use std::alloc::Layout;
-use std::io;
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroize;
 
-/// プラットフォーム固有のメモリ保護機能を提供
-struct MemoryProtector;
+#[cfg(test)]
+use secure_memory_tests::{self as probe, Event};
 
-impl MemoryProtector {
-    /// メモリをロックしてスワップを防ぐ
-    #[inline]
-    fn lock_memory(buffer: &mut [u8]) -> Result<(), String> {
-        if buffer.is_empty() {
-            return Ok(());
-        }
+/// OS によるロックと明示解除の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryLockStatus {
+    Locked,
+    Unlocked,
+}
 
-        #[cfg(unix)]
-        {
-            let ptr = buffer.as_mut_ptr() as *mut libc::c_void;
-            let len = buffer.len();
-            // SAFETY:
-            // - `ptr` は `buffer` の有効な先頭ポインタ
-            // - `len` は `buffer` の実長で、呼び出し中は生存している
-            // - C API は読み書きせず、ページロックを設定するだけ
-            let result = unsafe { libc::mlock(ptr, len) };
-            if result != 0 {
-                return Err(io::Error::last_os_error().to_string());
+/// Linux のコアダンプ除外の適用結果。ロック状態とは独立している。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdditionalProtectionStatus {
+    Applied,
+    Unsupported,
+    /// 初期化に失敗したため、エラーからのみ取得できる。
+    Failed,
+}
+
+// 公開済みの MemoryError(String) を維持し、OS 依存のエラー文言で判定しない。
+const DUMP_PROTECTION_FAILED: &str = "Core dump exclusion failed";
+
+impl CryptoError {
+    /// ダンプ除外に失敗した場合だけ `Some(AdditionalProtectionStatus::Failed)` を返す。
+    /// ライブラリが返したエラーの分類用。同じ文言で自作した `MemoryError` も同じ結果になる。
+    pub fn additional_protection_status(&self) -> Option<AdditionalProtectionStatus> {
+        match self {
+            Self::MemoryError(message) if message == DUMP_PROTECTION_FAILED => {
+                Some(AdditionalProtectionStatus::Failed)
             }
+            _ => None,
         }
-
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Memory::VirtualLock;
-            let ptr = buffer.as_mut_ptr() as *mut core::ffi::c_void;
-            let len = buffer.len();
-            // SAFETY:
-            // - `ptr` は `buffer` の有効な先頭ポインタ
-            // - `len` は `buffer` の実長で、呼び出し中は生存している
-            // - Win32 API の契約に従い、メモリロック設定のみを行う
-            let ok = unsafe { VirtualLock(ptr, len) };
-            if ok == 0 {
-                return Err(io::Error::last_os_error().to_string());
-            }
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            // メモリロック非対応OSではベストエフォートで処理継続
-            return Ok(());
-        }
-
-        Ok(())
-    }
-
-    /// メモリロックを解除
-    #[inline]
-    fn unlock_memory(buffer: &mut [u8]) -> Result<(), String> {
-        if buffer.is_empty() {
-            return Ok(());
-        }
-
-        #[cfg(unix)]
-        {
-            let ptr = buffer.as_mut_ptr() as *mut libc::c_void;
-            let len = buffer.len();
-            // SAFETY:
-            // - `ptr` は `buffer` の有効な先頭ポインタ
-            // - `len` は `buffer` の実長で、呼び出し中は生存している
-            // - C API はロック解除のメタデータ更新のみを行う
-            let result = unsafe { libc::munlock(ptr, len) };
-            if result != 0 {
-                return Err(io::Error::last_os_error().to_string());
-            }
-        }
-
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Memory::VirtualUnlock;
-            let ptr = buffer.as_mut_ptr() as *mut core::ffi::c_void;
-            let len = buffer.len();
-            // SAFETY:
-            // - `ptr` は `buffer` の有効な先頭ポインタ
-            // - `len` は `buffer` の実長で、呼び出し中は生存している
-            // - Win32 API の契約に従い、メモリロック解除のみを行う
-            let ok = unsafe { VirtualUnlock(ptr, len) };
-            if ok == 0 {
-                return Err(io::Error::last_os_error().to_string());
-            }
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            return Ok(());
-        }
-
-        Ok(())
-    }
-
-    /// 追加のメモリ保護
-    /// コアダンプ除外など
-    #[inline]
-    fn additional_protection(buffer: &mut [u8]) -> Result<(), String> {
-        if buffer.is_empty() {
-            return Ok(());
-        }
-
-        #[cfg(all(unix, target_os = "linux"))]
-        {
-            let ptr = buffer.as_mut_ptr() as *mut libc::c_void;
-            let len = buffer.len();
-            // SAFETY:
-            // - `ptr` は `buffer` の有効な先頭ポインタ
-            // - `len` は `buffer` の実長で、呼び出し中は生存している
-            // - `madvise` には DONTDUMP ヒントのみを渡す
-            let result = unsafe { libc::madvise(ptr, len, libc::MADV_DONTDUMP) };
-            if result != 0 {
-                return Err(io::Error::last_os_error().to_string());
-            }
-        }
-
-        Ok(())
     }
 }
 
-/// メモリ保護の状態を呼び出し元に通知するためのレポート。
+/// このインスタンスが最後に確認した OS の保護状態。
 #[derive(Debug, Clone)]
 pub struct MemoryProtectionStatus {
-    additional_protection_error: Option<String>,
+    lock: MemoryLockStatus,
+    additional: AdditionalProtectionStatus,
 }
 
 impl MemoryProtectionStatus {
+    pub fn lock_status(&self) -> MemoryLockStatus {
+        self.lock
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.lock == MemoryLockStatus::Locked
+    }
+
+    pub fn additional_protection_status(&self) -> AdditionalProtectionStatus {
+        self.additional
+    }
+
+    /// 互換性のために維持。必須保護の失敗はコンストラクタが返すため、
+    /// 構築済みの値では常に `None`。適用の有無は `additional_protection_status` で確認する。
     pub fn additional_protection_error(&self) -> Option<&str> {
-        self.additional_protection_error.as_deref()
+        None
     }
 }
 
-/// セキュアメモリアロケータ
-/// ゼロ化とプラットフォーム保護を自動的に行うセキュアなメモリ管理を提供します。
+mod pages {
+    use super::*;
+    use std::{ptr::NonNull, slice};
+
+    #[cfg(windows)]
+    use windows_sys::Win32::System::{
+        Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualLock, VirtualUnlock,
+        },
+        SystemInformation::{GetSystemInfo, SYSTEM_INFO},
+    };
+
+    pub(super) fn page_size() -> Option<usize> {
+        #[cfg(unix)]
+        {
+            // SAFETY: _SC_PAGESIZE はポインタ引数を必要としない sysconf の問い合わせ項目。
+            let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            usize::try_from(size).ok().filter(|&n| n > 0)
+        }
+        #[cfg(windows)]
+        {
+            let mut info = SYSTEM_INFO::default();
+            // SAFETY: info は呼び出し中有効で、SYSTEM_INFO 全体を排他的に書き込める。
+            unsafe { GetSystemInfo(&mut info) };
+            usize::try_from(info.dwPageSize).ok().filter(|&n| n > 0)
+        }
+        #[cfg(not(any(unix, windows)))]
+        None
+    }
+
+    pub(super) fn mapping_len(requested: usize, page: Option<usize>) -> CryptoResult<usize> {
+        if requested == 0 {
+            return Err(CryptoError::MemoryError(
+                "Zero-length memory allocation".into(),
+            ));
+        }
+        let page = page.ok_or_else(|| CryptoError::MemoryError("Invalid page size".into()))?;
+        requested
+            .checked_next_multiple_of(page)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| CryptoError::MemoryError("Layout error".into()))
+    }
+
+    // ロック失敗時には未使用のページに触れずに解放する。
+    struct Mapping {
+        base: NonNull<u8>,
+        len: usize,
+    }
+
+    // SAFETY: プロセス内の専用領域を単独所有し、確保時と別のスレッドでも解除・解放できる。
+    unsafe impl Send for Mapping {}
+    // SAFETY: 共有参照からは読み取りのみ。書き込み、解除、解放は排他的な借用を要する。
+    unsafe impl Sync for Mapping {}
+
+    impl Mapping {
+        fn new(requested: usize) -> CryptoResult<Self> {
+            let len = mapping_len(requested, page_size())?;
+            let failed = || CryptoError::MemoryError("Memory allocation failed".into());
+            #[cfg(test)]
+            if probe::event(Event::Map) {
+                return Err(failed());
+            }
+
+            #[cfg(unix)]
+            let base = {
+                // SAFETY: 正のページ単位の長さで、アドレス指定のない匿名・非共有の読み書き領域を要求する。
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                if ptr == libc::MAP_FAILED {
+                    return Err(failed());
+                }
+                let Some(base) = NonNull::new(ptr.cast::<u8>()) else {
+                    // SAFETY: mmap は成功したがアドレス 0 から Rust の参照を作れない。元の範囲をそのまま返す。
+                    unsafe { libc::munmap(ptr, len) };
+                    return Err(failed());
+                };
+                base
+            };
+            #[cfg(windows)]
+            let base = {
+                // SAFETY: アドレスは OS に選ばせ、検証済みの全長を読み書き可能な状態で予約・コミットする。
+                let ptr = unsafe {
+                    VirtualAlloc(
+                        std::ptr::null(),
+                        len,
+                        MEM_RESERVE | MEM_COMMIT,
+                        PAGE_READWRITE,
+                    )
+                };
+                NonNull::new(ptr.cast::<u8>()).ok_or_else(failed)?
+            };
+            #[cfg(any(unix, windows))]
+            {
+                Ok(Self { base, len })
+            }
+            #[cfg(not(any(unix, windows)))]
+            Err(failed())
+        }
+
+        fn bytes(&self) -> &[u8] {
+            // SAFETY: 単一の匿名領域はゼロ初期化済み。非 null かつ u8 に整列し、全長は
+            // isize::MAX 以下。所有者の共有借用中は書き込み・解放されない。
+            unsafe { slice::from_raw_parts(self.base.as_ptr(), self.len) }
+        }
+
+        fn bytes_mut(&mut self) -> &mut [u8] {
+            // SAFETY: 非 null で u8 に整列した初期化済みの単一領域を全長 (isize::MAX 以下)
+            // にわたって排他借用する。戻り値の寿命は所有者の借用に限定される。
+            unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.len) }
+        }
+
+        fn lock(&mut self) -> bool {
+            #[cfg(test)]
+            if probe::event(Event::Lock) {
+                return false;
+            }
+            #[cfg(unix)]
+            // SAFETY: 生存中の専用マッピングの先頭と全長を渡し、ページ属性だけを変更する。
+            unsafe {
+                libc::mlock(self.base.as_ptr().cast(), self.len) == 0
+            }
+            #[cfg(windows)]
+            // SAFETY: 全ページがコミット済みで、呼び出し中に解放されない。
+            unsafe {
+                VirtualLock(self.base.as_ptr().cast(), self.len) != 0
+            }
+            #[cfg(not(any(unix, windows)))]
+            false
+        }
+
+        fn exclude_from_dumps(&mut self) -> AdditionalProtectionStatus {
+            #[cfg(test)]
+            if probe::event(Event::Additional) {
+                return AdditionalProtectionStatus::Failed;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: mmap のページ境界から所有範囲全体に DONTDUMP だけを適用する。
+                let result = unsafe {
+                    libc::madvise(self.base.as_ptr().cast(), self.len, libc::MADV_DONTDUMP)
+                };
+                if result == 0 {
+                    AdditionalProtectionStatus::Applied
+                } else {
+                    AdditionalProtectionStatus::Failed
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            AdditionalProtectionStatus::Unsupported
+        }
+
+        fn unlock(&mut self) -> bool {
+            #[cfg(test)]
+            if probe::event(Event::Unlock) {
+                return false;
+            }
+            #[cfg(unix)]
+            // SAFETY: ロックに成功した生存中の専用領域と同じ範囲を渡す。
+            unsafe {
+                libc::munlock(self.base.as_ptr().cast(), self.len) == 0
+            }
+            #[cfg(windows)]
+            // SAFETY: VirtualLock に渡した範囲はコミット済みのまま排他的に所有している。
+            unsafe {
+                VirtualUnlock(self.base.as_ptr().cast(), self.len) != 0
+            }
+            #[cfg(not(any(unix, windows)))]
+            false
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            // SAFETY: mmap で得た元の範囲を唯一の所有者が一度だけ解放する。借用は残っていない。
+            let _released = unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) } == 0;
+            #[cfg(windows)]
+            // SAFETY: 借用は終了し、元の予約先頭とサイズ 0 で領域全体を一度だけ解放する。
+            let _released = unsafe { VirtualFree(self.base.as_ptr().cast(), 0, MEM_RELEASE) } != 0;
+            #[cfg(all(test, any(unix, windows)))]
+            probe::event(Event::Release(_released));
+        }
+    }
+
+    pub(super) struct PageAllocation {
+        mapping: Mapping,
+        status: MemoryProtectionStatus,
+    }
+
+    impl PageAllocation {
+        pub(super) fn new(requested: usize) -> CryptoResult<Self> {
+            let mut mapping = Mapping::new(requested)?;
+            if !mapping.lock() {
+                return Err(CryptoError::MemoryError("Memory protection failed".into()));
+            }
+
+            // 追加保護で失敗しても、ロック済みの領域には必ず Drop を適用する。
+            let mut pages = Self {
+                mapping,
+                status: MemoryProtectionStatus {
+                    lock: MemoryLockStatus::Locked,
+                    additional: AdditionalProtectionStatus::Unsupported,
+                },
+            };
+            pages.status.additional = pages.mapping.exclude_from_dumps();
+            if pages.status.additional == AdditionalProtectionStatus::Failed {
+                return Err(CryptoError::MemoryError(DUMP_PROTECTION_FAILED.into()));
+            }
+            Ok(pages)
+        }
+
+        pub(super) fn bytes(&self) -> &[u8] {
+            self.mapping.bytes()
+        }
+
+        pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
+            self.mapping.bytes_mut()
+        }
+
+        pub(super) fn status(&self) -> &MemoryProtectionStatus {
+            &self.status
+        }
+
+        pub(super) fn try_unlock(&mut self) -> CryptoResult<()> {
+            if !self.status.is_locked() {
+                return Ok(());
+            }
+
+            // 可変スライスから再度書き込めるため、毎回全ページを確認する。
+            let mut zero = Choice::from(1);
+            for byte in self.bytes() {
+                zero &= byte.ct_eq(&0);
+                #[cfg(test)]
+                probe::scanned_byte();
+            }
+            if !bool::from(zero) {
+                return Err(CryptoError::MemoryError("Memory is not cleared".into()));
+            }
+            if !self.mapping.unlock() {
+                return Err(CryptoError::MemoryError("Memory unlock failed".into()));
+            }
+            self.status.lock = MemoryLockStatus::Unlocked;
+            Ok(())
+        }
+    }
+
+    impl Drop for PageAllocation {
+        fn drop(&mut self) {
+            self.bytes_mut().zeroize();
+            #[cfg(test)]
+            probe::event(Event::Wipe(self.bytes().iter().all(|&b| b == 0)));
+            if self.status.is_locked() {
+                let _ = self.mapping.unlock();
+            }
+            // 解除の成否にかかわらず、続いて Mapping::drop が領域を解放する。
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    mod windows_tests {
+        use super::*;
+
+        #[test]
+        fn virtual_unlock_reports_an_already_unlocked_range() {
+            let mut mapping = Mapping::new(page_size().expect("Windows page size") + 1)
+                .expect("Windows mapping should be allocated");
+            assert!(mapping.lock(), "VirtualLock should lock the mapping");
+            assert!(mapping.unlock(), "VirtualUnlock should unlock the mapping");
+            assert!(
+                !mapping.unlock(),
+                "VirtualUnlock should fail when the range is already unlocked"
+            );
+        }
+    }
+}
+
+/// インスタンスごとに専用ページを所有する固定長のバッファ。
 pub struct SecureMemory {
-    data: Vec<u8>,
-    protection: MemoryProtectionStatus,
+    pages: pages::PageAllocation,
+    len: usize,
 }
 
 impl SecureMemory {
-    /// 新しいセキュアメモリを割り当てる
-    /// - メモリロック（mlock/VirtualLock）でスワップ防止
-    /// - Linuxではmadviseでコアダンプ除外
-    /// - 割り当て直後にゼロクリア
-    /// - エラー時は詳細な情報を返却
+    /// ゼロ初期化した領域をロックし、Linux ではコアダンプからも除外する。
+    ///
+    /// # Errors
+    /// 長さがゼロまたは過大な場合、確保または必須保護に失敗した場合は
+    /// [`CryptoError::MemoryError`] を返す。保護を省いて再試行しない。
     pub fn new(len: usize) -> CryptoResult<Self> {
-        if len == 0 {
-            return Err(CryptoError::MemoryError(
-                "Zero-length memory allocation".to_string(),
-            ));
-        }
-
-        Layout::array::<u8>(len)
-            .map_err(|_| CryptoError::MemoryError("Layout error".to_string()))?;
-
-        let mut data = Vec::new();
-        if data.try_reserve_exact(len).is_err() {
-            return Err(CryptoError::MemoryError(
-                "Memory allocation failed".to_string(),
-            ));
-        }
-        data.resize(len, 0u8);
-
-        if let Err(e) = MemoryProtector::lock_memory(&mut data) {
-            return Err(CryptoError::MemoryError(format!(
-                "Memory protection failed: {e}"
-            )));
-        }
-
-        let additional_protection_error = MemoryProtector::additional_protection(&mut data).err();
-
         Ok(Self {
-            data,
-            protection: MemoryProtectionStatus {
-                additional_protection_error,
-            },
+            pages: pages::PageAllocation::new(len)?,
+            len,
         })
     }
 
-    /// スライスとしてアクセス
+    /// 要求した長さのバイト列を返す。ページ末尾の余白は含まない。
     pub fn as_slice(&self) -> &[u8] {
-        &self.data
+        &self.pages.bytes()[..self.len]
     }
 
-    /// 可変スライスとしてアクセス
+    /// 明示解除後も書き込めるが、再ロックは行わず、書き込んだ情報はスワップされ得る。
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.data
+        &mut self.pages.bytes_mut()[..self.len]
     }
 
-    /// 確保済みのバッファ長を返却
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.len
     }
 
-    /// 空かどうかを返却
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.len == 0
     }
 
-    /// 容量を取得
     pub fn capacity(&self) -> usize {
-        self.data.len()
+        self.len
     }
 
-    /// 追加保護の状態を取得
+    /// 明示解除後に再度書き込んでも、ロック状態は解除済みのままになる。
     pub fn protection_status(&self) -> &MemoryProtectionStatus {
-        &self.protection
+        self.pages.status()
     }
 
-    /// 明示的にメモリロック解除を試みる
+    /// 全ページがゼロの場合にだけロックを解除する。データは消去しない。
+    /// ロック中は内容によらず全域を走査する。厳密な定時間性は保証しない。
+    /// 解除済みなら再書き込み後も何もせず成功する。ダンプ除外の状態は変えない。
+    /// 解除後も Drop 時には全ページをゼロ化する。
+    ///
+    /// # Errors
+    /// 非ゼロのデータが残っている場合や OS が解除を拒否した場合は
+    /// [`CryptoError::MemoryError`] を返し、解除済みとは記録しない。
+    ///
+    /// ```
+    /// # use rust_unique_pass::{CryptoError, MemoryProtection, SecureMemory};
+    /// # fn main() -> Result<(), CryptoError> {
+    /// let mut memory = SecureMemory::new(16)?;
+    /// MemoryProtection::secure_clear(&mut memory.as_mut_slice().iter_mut());
+    /// memory.try_unlock()?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn try_unlock(&mut self) -> CryptoResult<()> {
-        MemoryProtector::unlock_memory(&mut self.data)
-            .map_err(|e| CryptoError::MemoryError(format!("Memory unlock failed: {e}")))
+        self.pages.try_unlock()
     }
 }
 
+// 公開型の Drop 実装を維持し、領域本体の消去と解放は PageAllocation に任せる。
 impl Drop for SecureMemory {
     fn drop(&mut self) {
-        self.data.zeroize();
-
-        let _ = MemoryProtector::unlock_memory(&mut self.data);
+        self.len.zeroize();
     }
 }
 
@@ -260,7 +450,8 @@ pub struct SecureString {
 }
 
 impl SecureString {
-    /// 通常の文字列からセキュア文字列を作成
+    /// [`SecureMemory::new`] の必須保護がすべて成功してから文字列をコピーする。
+    /// 空文字列や保護失敗時は [`CryptoError::MemoryError`] を返す。
     ///
     /// # Notes
     /// 注意: 入力の `&str` はコピーされるだけで、呼び出し側のバッファは
@@ -271,6 +462,8 @@ impl SecureString {
     pub fn new(s: &str) -> CryptoResult<Self> {
         let bytes = s.as_bytes();
         let mut memory = SecureMemory::new(bytes.len())?;
+        #[cfg(test)]
+        probe::event(Event::Copy);
         memory.as_mut_slice().copy_from_slice(bytes);
 
         Ok(Self {
@@ -279,7 +472,7 @@ impl SecureString {
         })
     }
 
-    /// 空のセキュア文字列を作成
+    /// [`SecureMemory::new`] と同じ保護を適用し、空の文字列を作成する。
     pub fn with_capacity(capacity: usize) -> CryptoResult<Self> {
         let memory = SecureMemory::new(capacity)?;
 
@@ -321,14 +514,16 @@ impl SecureString {
     pub fn capacity(&self) -> usize {
         self.data.capacity()
     }
+
+    /// 文字列を格納している領域の保護状態を返す。
+    pub fn protection_status(&self) -> &MemoryProtectionStatus {
+        self.data.protection_status()
+    }
 }
 
 impl Drop for SecureString {
     fn drop(&mut self) {
-        if self.len > 0 {
-            let slice = &mut self.data.as_mut_slice()[..self.len];
-            slice.zeroize();
-        }
+        self.len.zeroize();
     }
 }
 
@@ -378,3 +573,7 @@ impl MemoryProtection {
         result.unwrap_u8() == 1
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/secure_memory_tests.rs"]
+mod secure_memory_tests;

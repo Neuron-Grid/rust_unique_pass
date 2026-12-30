@@ -1,4 +1,5 @@
 use rust_unique_pass::{MAX_PASSWORD_CHARS, zxcvbn_entropy_score};
+use zxcvbn::zxcvbn;
 
 type TestResult<T> = std::result::Result<T, String>;
 
@@ -52,5 +53,37 @@ fn valid_password() -> TestResult<()> {
         .map_err(|e| format!("expected valid result: {e}"))?;
     assert!(bits > 0.0);
     assert!(score <= 4);
+    Ok(())
+}
+
+#[test]
+fn entropy_uses_unsaturated_log_guess_estimate() -> TestResult<()> {
+    let password = "A9!bC8@dE7#fG6$hI5%jK4";
+    let analysis = zxcvbn(password, &[]);
+    assert_eq!(analysis.guesses(), u64::MAX);
+    let (bits, _) =
+        zxcvbn_entropy_score(password).map_err(|e| format!("expected valid result: {e}"))?;
+    assert!(bits.is_finite());
+    assert!(bits > (u64::MAX as f64).log2());
+    assert!((bits - analysis.guesses_log10() * std::f64::consts::LOG2_10).abs() < 0.0001);
+    Ok(())
+}
+
+#[test]
+fn strength_evaluation_is_limited_to_first_100_unicode_characters() -> TestResult<()> {
+    for count in [15, 99, 100, 101, 256, 512, MAX_PASSWORD_CHARS] {
+        let password = "パ".repeat(count);
+        let (bits, score) =
+            zxcvbn_entropy_score(&password).map_err(|e| format!("expected valid result: {e}"))?;
+        assert!(bits.is_finite());
+        assert!(score <= 4);
+    }
+
+    let evaluated = "a".repeat(100);
+    let with_ignored_suffix = format!("{evaluated}Z");
+    assert_eq!(
+        zxcvbn_entropy_score(&evaluated),
+        zxcvbn_entropy_score(&with_ignored_suffix)
+    );
     Ok(())
 }

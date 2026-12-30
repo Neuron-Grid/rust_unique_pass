@@ -63,7 +63,14 @@ impl Warning {
     pub(crate) fn to_message(&self, bundle: &FluentBundle<FluentResource>) -> String {
         match self {
             Warning::WeakTargetScore(score) => {
-                format!("Warning: very weak target score {} requested (0/1)", score)
+                let mut args = FluentArgs::new();
+                args.set("score", *score as i64);
+                fallback_translation(
+                    bundle,
+                    "warning_weak_target_score",
+                    &format!("Warning: very weak target score {score} requested (0/1)"),
+                    Some(&args),
+                )
             }
             Warning::BestEffort {
                 target_score,
@@ -116,6 +123,7 @@ pub(crate) fn build_strength_line(
     args: &RupassArgs,
     score: u8,
     entropy_bits: f64,
+    evaluated: Option<(usize, usize)>,
 ) -> Option<String> {
     if args.quiet || !args.show_strength {
         return None;
@@ -125,12 +133,22 @@ pub(crate) fn build_strength_line(
     fargs.set("score", score as i64);
     let entropy_str = format!("{:.1}", entropy_bits);
     fargs.set("entropyBits", entropy_str.as_str());
-    Some(fallback_translation(
-        bundle,
-        "info_strength_line",
-        &format!("Strength: {}/4 (entropy: {:.1} bits)", score, entropy_bits),
-        Some(&fargs),
-    ))
+    let (key, fallback) = if let Some((evaluated, total)) = evaluated {
+        fargs.set("evaluatedChars", evaluated as i64);
+        fargs.set("totalChars", total as i64);
+        (
+            "info_strength_line_evaluated",
+            format!(
+                "Strength: {score}/4 (estimated guesses: {entropy_str} bits; evaluated {evaluated} of {total} characters)"
+            ),
+        )
+    } else {
+        (
+            "info_strength_line",
+            format!("Strength: {score}/4 (estimated guesses: {entropy_str} bits)"),
+        )
+    };
+    Some(fallback_translation(bundle, key, &fallback, Some(&fargs)))
 }
 
 /// # Overview

@@ -63,6 +63,7 @@ pub trait UserInterface {
 #[doc(alias = "stdio")]
 pub struct StdioInterface {
     reader: BufReader<io::Stdin>,
+    print_to_stderr: bool,
 }
 
 impl Default for StdioInterface {
@@ -72,11 +73,19 @@ impl Default for StdioInterface {
     fn default() -> Self {
         Self {
             reader: BufReader::new(io::stdin()),
+            print_to_stderr: false,
         }
     }
 }
 
 impl StdioInterface {
+    pub(crate) fn for_prompts() -> Self {
+        Self {
+            print_to_stderr: true,
+            ..Self::default()
+        }
+    }
+
     /// # Overview
     /// [`StdioInterface`] の新しいインスタンスを作成します。
     /// [`Default::default()`] と同じです。
@@ -88,7 +97,7 @@ impl StdioInterface {
 #[async_trait(?Send)]
 impl UserInterface for StdioInterface {
     /// # Overview
-    /// 標準出力にプロンプトメッセージを表示し、標準入力から一行読み取ります。
+    /// 標準エラーにプロンプトメッセージを表示し、標準入力から一行読み取ります。
     ///
     /// # Arguments
     /// * `message`: ユーザーに表示するプロンプトメッセージ。
@@ -99,12 +108,12 @@ impl UserInterface for StdioInterface {
     /// # Errors
     /// 標準入出力エラーが発生した場合、[`Result`] を返します。
     async fn prompt(&mut self, message: &str) -> Result<String> {
-        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
 
         // メッセージを複製せずに直接書き出し
-        stdout.write_all(message.as_bytes()).await?;
-        stdout.write_all(b"\n").await?;
-        stdout.flush().await?;
+        stderr.write_all(message.as_bytes()).await?;
+        stderr.write_all(b"\n").await?;
+        stderr.flush().await?;
 
         // 1 バイトずつ読み取り、行長上限を厳密に適用しつつ EOF も検知する。
         // tokio の `read_line` は EOF でも `Ok(0)` と空文字列を返すため、
@@ -156,7 +165,7 @@ impl UserInterface for StdioInterface {
     }
 
     /// # Overview
-    /// 標準出力にメッセージを表示します。
+    /// インスタンスの出力先にメッセージを表示します。
     ///
     /// # Arguments
     /// * `message`: ユーザーに表示するメッセージ。
@@ -165,14 +174,20 @@ impl UserInterface for StdioInterface {
     /// 処理が成功した場合、`Ok(())` を返します。
     ///
     /// # Errors
-    /// 標準出力エラーが発生した場合、[`Result`] を返します。
+    /// 出力先への書き込みエラーが発生した場合、[`Result`] を返します。
     async fn print(&mut self, message: &str) -> Result<()> {
-        let mut stdout = io::stdout();
-
         // ヒープに複製を作らずに書き出し
-        stdout.write_all(message.as_bytes()).await?;
-        stdout.write_all(b"\n").await?;
-        stdout.flush().await?;
+        if self.print_to_stderr {
+            let mut stderr = io::stderr();
+            stderr.write_all(message.as_bytes()).await?;
+            stderr.write_all(b"\n").await?;
+            stderr.flush().await?;
+        } else {
+            let mut stdout = io::stdout();
+            stdout.write_all(message.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
         Ok(())
     }
 }

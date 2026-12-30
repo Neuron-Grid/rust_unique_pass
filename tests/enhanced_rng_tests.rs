@@ -109,10 +109,10 @@ async fn test_manual_reseed() -> TestResult<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_concurrent_access() -> TestResult<()> {
+#[test]
+fn test_concurrent_access() -> TestResult<()> {
     use std::sync::Arc;
-    use tokio::task;
+    use std::thread;
 
     let rng = Arc::new(SecureRng::new().map_err(|e| format!("SecureRng::new failed: {e:?}"))?);
     let mut handles = vec![];
@@ -120,7 +120,7 @@ async fn test_concurrent_access() -> TestResult<()> {
     // 並行アクセステスト
     for _ in 0..10 {
         let rng_clone = rng.clone();
-        let handle = task::spawn(async move {
+        let handle = thread::spawn(move || {
             let mut buffer = [0u8; 100];
             for _ in 0..10 {
                 rng_clone
@@ -132,11 +132,59 @@ async fn test_concurrent_access() -> TestResult<()> {
         handles.push(handle);
     }
 
-    // すべてのタスクが正常完了することを確認
+    // すべてのスレッドが正常完了することを確認
     for handle in handles {
         handle
-            .await
+            .join()
             .map_err(|e| format!("task join failed: {e:?}"))??;
     }
+    let stats = rng.get_statistics();
+    assert_eq!(stats.output_bytes, 10 * 10 * 100);
+    assert_eq!(stats.requests, 10 * 10);
+    Ok(())
+}
+
+#[test]
+fn test_global_rng_concurrent_statistics() -> TestResult<()> {
+    use rust_unique_pass::GlobalRng;
+    use std::thread;
+
+    let rng = Arc::new(GlobalRng::new().map_err(|e| format!("GlobalRng::new failed: {e:?}"))?);
+    let mut handles = vec![];
+
+    for _ in 0..8 {
+        let rng = rng.clone();
+        handles.push(thread::spawn(move || {
+            let mut buffer = [0u8; 64];
+            for _ in 0..50 {
+                rng.generate_bytes(&mut buffer)
+                    .map_err(|e| format!("generate_bytes failed: {e:?}"))?;
+            }
+            Ok::<(), String>(())
+        }));
+    }
+
+    for handle in handles {
+        handle
+            .join()
+            .map_err(|e| format!("task join failed: {e:?}"))??;
+    }
+
+    let stats = rng.get_statistics();
+    assert_eq!(stats.output_bytes, 8 * 50 * 64);
+    Ok(())
+}
+
+#[test]
+fn request_probe_preserves_the_global_byte_window() -> rust_unique_pass::Result<()> {
+    let global = rust_unique_pass::GlobalRng::new()?;
+    let local = SecureRng::new()?;
+    for _ in 0..10_001 {
+        local.generate_bytes(&mut [0])?;
+        global.generate_bytes(&mut [0])?;
+    }
+    assert_eq!(local.get_statistics().requests, 1);
+    assert_eq!(local.get_statistics().output_bytes, 1);
+    assert_eq!(global.get_statistics().output_bytes, 10_001);
     Ok(())
 }

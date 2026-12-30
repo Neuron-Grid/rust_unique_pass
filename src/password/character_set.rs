@@ -19,56 +19,77 @@ use fluent::{FluentArgs, FluentBundle, FluentResource};
 
 const DEFAULT_SPECIAL_CHARS: &str = "~!@#$%^&*_-+=(){}[]:;<>,.?/";
 
-/// # Overview
-/// パスワード生成に使用する文字セットを組み立てます。
-/// コマンドライン引数とユーザーの入力を基に、使用可能な文字と必須の文字セットを決定します。
-///
-/// # Arguments
-/// * `ui`: ユーザーとの対話に使用する [`UserInterface`] トレイトオブジェクト。
-/// * `bundle`: 国際化対応に使用する [`FluentBundle`] オブジェクト。
-/// * `args`: コマンドライン引数を格納した [`RupassArgs`] 構造体。
-///
-/// # Returns
-/// 組み立てられた文字セット全体 (`String`) と、パスワードに最低1文字含める必要がある文字セットのリスト (`Vec<String>`) を含むタプルを返します。
-///
-/// # Errors
-/// ユーザー入力の処理中にエラーが発生した場合、[`GenerationError`] を含む [`Result`] を返します。
-/// 文字セットが何も選択されなかった場合、[`GenerationError::NoCharacterSet`] を返します。
-#[doc(alias = "charset")]
-#[doc(alias = "character set")]
-pub async fn assemble_character_set(
+pub(super) struct CharacterSet {
+    pub all: Vec<char>,
+    pub required: Vec<Vec<char>>,
+    pub classes: Vec<usize>,
+}
+
+pub(super) async fn assemble_character_set(
     ui: &mut dyn UserInterface,
     bundle: &FluentBundle<FluentResource>,
     args: &RupassArgs,
-) -> Result<(String, Vec<String>)> {
-    let (base, req) = assemble_flag_based_charset(args);
-    let interactive = !args.no_prompt;
-    let (mut charset, mut req_sets) = if interactive {
-        ask_user_for_additional_sets(ui, bundle, args, base, req).await?
-    } else {
-        (base, req)
-    };
-
-    let special_mode = resolve_special_chars_mode(args, interactive);
-    let special = resolve_special_characters(ui, bundle, special_mode).await?;
-    if !special.is_empty() {
-        charset.push_str(&special);
-        req_sets.push(special);
+) -> Result<CharacterSet> {
+    let mut enabled = [
+        args.numbers || args.all,
+        args.uppercase || args.all,
+        args.lowercase || args.all,
+    ];
+    if !args.no_prompt {
+        for (id, skip, key) in [
+            (1, args.no_uppercase, "question_uppercase"),
+            (2, args.no_lowercase, "question_lowercase"),
+            (0, args.no_numbers, "question_numbers"),
+        ] {
+            if !skip && !enabled[id] {
+                let question = crate::core::utils::fallback_translation(bundle, key, "", None);
+                enabled[id] = crate::core::utils::ask_user_yes_no(ui, bundle, &question).await?;
+            }
+        }
     }
 
-    if charset.is_empty() {
+    let special = resolve_special_characters(
+        ui,
+        bundle,
+        resolve_special_chars_mode(args, !args.no_prompt),
+    )
+    .await?;
+    let mut all = Vec::new();
+    let mut required = Vec::new();
+    let mut classes = Vec::new();
+    for (id, set) in [
+        "0123456789",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "abcdefghijklmnopqrstuvwxyz",
+        special.as_str(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if set.is_empty() || (id < 3 && !enabled[id]) {
+            continue;
+        }
+        // Keep the class identity even when a custom set looks like an ASCII class.
+        let mut chars = Vec::new();
+        for ch in set.chars() {
+            if !chars.contains(&ch) {
+                chars.push(ch);
+            }
+            if !all.contains(&ch) {
+                all.push(ch);
+            }
+        }
+        required.push(chars);
+        classes.push(id);
+    }
+    if all.is_empty() {
         return Err(GenerationError::NoCharacterSet);
     }
-
-    // 文字セットの重複除去と最適化
-    let charset = remove_duplicate_chars(&charset);
-    let req_sets = req_sets
-        .into_iter()
-        .map(|s| remove_duplicate_chars(&s))
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    Ok((charset, req_sets))
+    Ok(CharacterSet {
+        all,
+        required,
+        classes,
+    })
 }
 
 /// 特殊文字の選択モード
@@ -86,15 +107,11 @@ fn resolve_special_chars_mode(args: &RupassArgs, interactive: bool) -> SpecialCh
         return SpecialCharsMode::Skip;
     }
 
-    if args.all {
-        return SpecialCharsMode::UseDefault;
-    }
-
     if let Some(custom) = args.symbols_set.as_ref() {
         return SpecialCharsMode::UseCustom(custom.as_str());
     }
 
-    if args.symbols {
+    if args.symbols || args.all {
         return SpecialCharsMode::UseDefault;
     }
 
@@ -118,114 +135,6 @@ async fn resolve_special_characters(
         SpecialCharsMode::UseCustom(custom) => Ok(custom.to_owned()),
         SpecialCharsMode::AskUser => prompt_special_characters(ui, bundle).await,
     }
-}
-
-/// # Overview
-/// コマンドラインフラグに基づいて初期の文字セットと必須文字セットを組み立てます。
-///
-/// # Arguments
-/// * `args`: コマンドライン引数を格納した [`RupassArgs`] 構造体。
-///
-/// # Returns
-/// フラグに基づいて組み立てられた文字セット (`String`) と、必須文字セットのリスト (`Vec<String>`) を含むタプルを返します。
-fn assemble_flag_based_charset(args: &RupassArgs) -> (String, Vec<String>) {
-    // --all が指定されている場合は全セットを有効化
-    if args.all {
-        return (
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".to_string(),
-            vec![
-                "0123456789".to_string(),
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string(),
-                "abcdefghijklmnopqrstuvwxyz".to_string(),
-            ],
-        );
-    }
-
-    let init = (String::new(), Vec::new());
-    [
-        (args.numbers, "0123456789"),
-        (args.uppercase, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-        (args.lowercase, "abcdefghijklmnopqrstuvwxyz"),
-    ]
-    .iter()
-    .fold(init, |(mut acc, mut req), (flag, set)| {
-        if *flag {
-            acc.push_str(set);
-            req.push((*set).to_owned());
-        }
-        (acc, req)
-    })
-}
-
-/// # Overview
-/// 文字列から重複文字を除去し、効率的な文字セットを生成します。
-/// パスワード生成処理の最適化に寄与します。
-///
-/// # Arguments
-/// * `input`: 重複除去対象の文字列
-///
-/// # Returns
-/// 重複が除去された文字列
-fn remove_duplicate_chars(input: &str) -> String {
-    use std::collections::HashSet;
-    let mut seen = HashSet::new();
-    input.chars().filter(|&c| seen.insert(c)).collect()
-}
-
-/// # Overview
-/// ユーザーに追加の文字セット（大文字、小文字、数字）を使用するかどうかを尋ねます。
-/// コマンドラインフラグで既に含まれている場合はスキップします。
-///
-/// # Arguments
-/// * `ui`: ユーザーとの対話に使用する [`UserInterface`] トレイトオブジェクト。
-/// * `bundle`: 国際化対応に使用する [`FluentBundle`] オブジェクト。
-/// * `args`: コマンドライン引数を格納した [`RupassArgs`] 構造体。
-/// * `charset`: 現在の文字セット。
-/// * `required`: 現在の必須文字セットのリスト。
-///
-/// # Returns
-/// ユーザーの選択に基づいて更新された文字セット (`String`) と必須文字セットのリスト (`Vec<String>`) を含むタプルを返します。
-///
-/// # Errors
-/// ユーザー入力の処理中にエラーが発生した場合、[`GenerationError`] を含む [`Result`] を返します。
-async fn ask_user_for_additional_sets(
-    ui: &mut dyn UserInterface,
-    bundle: &FluentBundle<FluentResource>,
-    args: &RupassArgs,
-    charset: String,
-    required: Vec<String>,
-) -> Result<(String, Vec<String>)> {
-    let q = [
-        (
-            args.no_uppercase,
-            "question_uppercase",
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-        ),
-        (
-            args.no_lowercase,
-            "question_lowercase",
-            "abcdefghijklmnopqrstuvwxyz",
-        ),
-        (args.no_numbers, "question_numbers", "0123456789"),
-    ];
-
-    let (mut acc, mut req) = (charset, required);
-
-    for (skip, key, chars) in q {
-        if skip {
-            continue;
-        }
-
-        if req.iter().any(|r| r == chars) {
-            continue;
-        }
-        let question = crate::core::utils::fallback_translation(bundle, key, "", None);
-        if crate::core::utils::ask_user_yes_no(ui, bundle, &question).await? {
-            acc.push_str(chars);
-            req.push(chars.to_owned());
-        }
-    }
-    Ok((acc, req))
 }
 
 /// # Overview

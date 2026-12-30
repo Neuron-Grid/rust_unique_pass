@@ -42,7 +42,7 @@ targets = [
 # If true, metadata will be collected with `--all-features`. Note that this can't
 # be toggled off if true, if you want to conditionally enable `--all-features` it
 # is recommended to pass `--all-features` on the cmd line instead
-all-features = false
+all-features = true
 # If true, metadata will be collected with `--no-default-features`. The same
 # caveat with `all-features` applies
 no-default-features = false
@@ -216,7 +216,7 @@ deny = [
 skip = [
     #"ansi_term@0.11.0",
     #{ crate = "ansi_term@0.11.0", reason = "you can specify a reason why it can't be updated/removed" },
-    { crate = "cpufeatures@0.2.17", reason = "rust-embed-utils 経由の sha2 が 0.2 系を要求し、rand 0.10 系の chacha20 は 0.3 系を要求するため、このワークスペース単体では統一できない" },
+    { crate = "syn@2.0.119", reason = "rust-embed-impl 8.14.0 and derive_builder_core 0.20.2 require syn 2, while clap_derive 4.6.9 and tokio-macros 2.7.2 require syn 3" },
 ]
 # Similarly to `skip` allows you to skip certain crates during duplicate
 # detection. Unlike skip, it also includes the entire tree of transitive

@@ -1,4 +1,4 @@
-## CONTRIBUTING
+# CONTRIBUTING
 As this project is developed by me personally, I have limited resources and time.
 Basically, the focus is on fixing bugs and enhancing stability.
 

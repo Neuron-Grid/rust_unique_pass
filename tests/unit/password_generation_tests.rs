@@ -7,7 +7,7 @@ use zeroize::{Zeroize, Zeroizing};
 const TEST_STREAM_BLOCK_SIZE: usize = 256;
 
 struct DeterministicOutcome {
-    password: String,
+    password: Zeroizing<String>,
     swap_count: usize,
     bytes_consumed: usize,
 }
@@ -123,7 +123,7 @@ impl PasswordStrengthEvaluator for SequenceEvaluator {
     }
 }
 
-fn run_strength_search_with_clock(
+async fn run_strength_search_with_clock(
     rng: &mut impl Rng,
     clock: &impl Clock,
     evaluator: &dyn PasswordStrengthEvaluator,
@@ -136,20 +136,23 @@ fn run_strength_search_with_clock(
     let all_vec: Vec<char> = "AbCdef0123456789!@#$".chars().collect();
     let req = vec![vec!['A'], vec!['b']];
     let config = StrengthSearchConfig {
-        all_vec: &all_vec,
-        req: &req,
+        all_vec,
+        req,
+        policy: None,
         len: 15,
         timeout_ms,
         min_score,
         strict,
     };
 
-    produce_password_within_time_sync_with_sampler_and_clock(
+    produce_password_within_time_with_sampler_and_clock(
         &mut sampler,
         &config,
         evaluator,
         clock,
+        &mut SearchStatus::default(),
     )
+    .await
 }
 
 fn assemble_random_password_with_rng(
@@ -165,8 +168,14 @@ fn assemble_random_password_with_rng(
     let stream = DeterministicByteStream::new(rng);
     let mut sampler = StreamingIndexSampler::new(stream);
     let mut swaps = 0usize;
-    let password =
-        assemble_random_password_internal(&mut sampler, all_vec, len, req, Some(&mut swaps))?;
+    let mut workspace = Workspace::new(len)?;
+    let valid = workspace.assemble(
+        &mut sampler,
+        len,
+        &Selection::Shuffle(all_vec, req),
+        Some(&mut swaps),
+    )?;
+    let password = valid.then_some(workspace.text);
     let StreamingIndexSampler { stream } = sampler;
 
     Ok(password.map(|password| DeterministicOutcome {
@@ -202,8 +211,8 @@ fn fisher_yates_executes_all_swaps() -> std::result::Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn timeout_budget_limits_evaluator_invocations() -> std::result::Result<(), String> {
+#[tokio::test]
+async fn timeout_budget_limits_evaluator_invocations() -> std::result::Result<(), String> {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
@@ -212,6 +221,7 @@ fn timeout_budget_limits_evaluator_invocations() -> std::result::Result<(), Stri
     let clock = SequenceClock::new(vec![Duration::from_millis(0), Duration::from_millis(1)]);
 
     let outcome = run_strength_search_with_clock(&mut rng, &clock, &evaluator, 0, 4, false)
+        .await
         .map_err(|e| format!("search failed: {e}"))?;
 
     assert_eq!(evaluator.call_count(), 1);
@@ -220,8 +230,8 @@ fn timeout_budget_limits_evaluator_invocations() -> std::result::Result<(), Stri
     Ok(())
 }
 
-#[test]
-fn strict_mode_keeps_contract_when_budget_expires() -> std::result::Result<(), String> {
+#[tokio::test]
+async fn strict_mode_keeps_contract_when_budget_expires() -> std::result::Result<(), String> {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
@@ -229,7 +239,7 @@ fn strict_mode_keeps_contract_when_budget_expires() -> std::result::Result<(), S
     let evaluator = SequenceEvaluator::new(vec![(0, 8.0)]);
     let clock = SequenceClock::new(vec![Duration::from_millis(0), Duration::from_millis(1)]);
 
-    let result = run_strength_search_with_clock(&mut rng, &clock, &evaluator, 0, 4, true);
+    let result = run_strength_search_with_clock(&mut rng, &clock, &evaluator, 0, 4, true).await;
     assert_eq!(evaluator.call_count(), 1);
     match result {
         Err(GenerationError::StrictTargetUnmet) => Ok(()),
@@ -238,8 +248,8 @@ fn strict_mode_keeps_contract_when_budget_expires() -> std::result::Result<(), S
     }
 }
 
-#[test]
-fn best_candidate_prefers_higher_entropy_on_same_score() -> std::result::Result<(), String> {
+#[tokio::test]
+async fn best_candidate_prefers_higher_entropy_on_same_score() -> std::result::Result<(), String> {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
@@ -253,12 +263,105 @@ fn best_candidate_prefers_higher_entropy_on_same_score() -> std::result::Result<
     ]);
 
     let outcome = run_strength_search_with_clock(&mut rng, &clock, &evaluator, 1, 4, false)
+        .await
         .map_err(|e| format!("search failed: {e}"))?;
 
     assert_eq!(evaluator.call_count(), 2);
     assert_eq!(outcome.score, 2);
     assert!((outcome.entropy_bits - 40.0).abs() < 0.0001);
     assert!(!outcome.reached_target);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn strength_search_yields_between_candidate_batches() -> Result<()> {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    let mut rng = ChaCha8Rng::from_seed([0x46; 32]);
+    let mut scores = vec![(0, 8.0); 70];
+    scores.push((4, 64.0));
+    let evaluator = std::rc::Rc::new(SequenceEvaluator::new(scores));
+    let clock = SequenceClock::new(vec![Duration::ZERO]);
+    let local = tokio::task::LocalSet::new();
+    let observed = evaluator.clone();
+    let (outcome, calls_at_observation) = local
+        .run_until(async {
+            let observer = tokio::task::spawn_local(async move { observed.call_count() });
+            let outcome =
+                run_strength_search_with_clock(&mut rng, &clock, evaluator.as_ref(), 10, 4, false)
+                    .await;
+            (outcome, observer.await.expect("observer completed"))
+        })
+        .await;
+    let outcome = outcome?;
+    assert!(
+        calls_at_observation > 0 && calls_at_observation < 71,
+        "observer saw {calls_at_observation} evaluator calls"
+    );
+    assert_eq!(evaluator.call_count(), 71);
+    assert_eq!(outcome.score, 4);
+    assert!(outcome.reached_target);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn strength_search_can_be_cancelled_at_a_batch_boundary() -> Result<()> {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    let mut rng = ChaCha8Rng::from_seed([0x47; 32]);
+    let mut scores = vec![(0, 8.0); 100];
+    scores.push((4, 64.0));
+    let evaluator = SequenceEvaluator::new(scores);
+    let clock = SequenceClock::new(vec![Duration::ZERO]);
+    let search = run_strength_search_with_clock(&mut rng, &clock, &evaluator, 10, 4, false);
+    tokio::select! {
+        biased;
+        _ = search => panic!("search finished without yielding"),
+        _ = std::future::ready(()) => {}
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(evaluator.call_count(), YIELD_INTERVAL);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn expired_budget_after_yield_stops_before_next_evaluation() {
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaCha8Rng::from_seed([0x48; 32]);
+    let evaluator = SequenceEvaluator::new(vec![(0, 8.0)]);
+    let mut times = vec![Duration::ZERO; 2 * YIELD_INTERVAL];
+    times.push(Duration::from_millis(10));
+    let clock = SequenceClock::new(times);
+    let mut search = std::pin::pin!(run_strength_search_with_clock(
+        &mut rng, &clock, &evaluator, 10, 4, true
+    ));
+    tokio::select! {
+        biased;
+        _ = &mut search => panic!("search did not yield"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(matches!(
+        search.await,
+        Err(GenerationError::StrictTargetUnmet)
+    ));
+    assert_eq!(evaluator.call_count(), YIELD_INTERVAL);
+}
+
+#[test]
+#[allow(deprecated)]
+fn legacy_retries_yield_without_a_tokio_runtime() -> Result<()> {
+    use std::task::{Context, Waker};
+    // All-zero draws produce a homogeneous candidate, consuming 15 draws and 14 swaps.
+    let batch_bytes = YIELD_INTERVAL * (15 + 14) * 8;
+    let mut stream = LimitedStream(2 * batch_bytes);
+    {
+        let mut future = std::pin::pin!(produce_secure_password(&mut stream, &['a', 'b'], 15, &[]));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(future.as_mut().poll(&mut context).is_pending());
+    }
+    assert_eq!(stream.0, batch_bytes);
     Ok(())
 }
 
@@ -277,7 +380,7 @@ fn feasibility_empty_all_vec_is_rejected() {
     let all: Vec<char> = vec![];
     let req: Vec<Vec<char>> = vec![];
     let err = validate_charset_feasibility(&all, &req, 16).unwrap_err();
-    matches!(err, GenerationError::GenerationFailed);
+    assert!(matches!(err, GenerationError::GenerationFailed));
 }
 
 #[test]
@@ -290,7 +393,7 @@ fn feasibility_too_many_required_sets_is_rejected() {
         "c".chars().collect(),
     ];
     let err = validate_charset_feasibility(&all, &req, 2).unwrap_err();
-    matches!(err, GenerationError::InvalidLength);
+    assert!(matches!(err, GenerationError::InvalidLength));
 }
 
 #[test]
@@ -299,7 +402,7 @@ fn feasibility_multibyte_only_charset_is_rejected_for_long_password() {
     let all: Vec<char> = "🔥🌊🌟".chars().collect();
     let req: Vec<Vec<char>> = vec![];
     let err = validate_charset_feasibility(&all, &req, 1024).unwrap_err();
-    matches!(err, GenerationError::InvalidCharset(_));
+    assert!(matches!(err, GenerationError::InvalidCharset(_)));
 }
 
 #[test]
@@ -318,7 +421,7 @@ fn feasibility_required_multibyte_overflows_at_extreme_length() {
     let all: Vec<char> = "🔥🌊".chars().collect();
     let req: Vec<Vec<char>> = vec!["a".chars().collect()];
     let err = validate_charset_feasibility(&all, &req, 1024).unwrap_err();
-    matches!(err, GenerationError::InvalidCharset(_));
+    assert!(matches!(err, GenerationError::InvalidCharset(_)));
 }
 
 #[test]
@@ -336,4 +439,156 @@ fn feasibility_boundary_exactly_at_max_passes() {
     let req: Vec<Vec<char>> = vec![];
     // 下限 = 3072 * 1 = 3072 == MAX_PASSWORD_BYTES → OK
     assert!(validate_charset_feasibility(&all, &req, 3072).is_ok());
+}
+
+#[tokio::test]
+async fn first_candidate_with_zero_estimates_is_retained() -> Result<()> {
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaCha8Rng::from_seed([13; 32]);
+    let evaluator = SequenceEvaluator::new(vec![(0, 0.0)]);
+    let outcome = run_strength_search_with_clock(
+        &mut rng,
+        &SequenceClock::new(vec![Duration::ZERO]),
+        &evaluator,
+        0,
+        4,
+        false,
+    )
+    .await?;
+    assert_eq!(evaluator.call_count(), 1);
+    assert_eq!(outcome.score, 0);
+    assert_eq!(outcome.entropy_bits, 0.0);
+    assert!(!outcome.reached_target && !outcome.password.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_evaluation_never_returns_a_previous_candidate() {
+    use rand::SeedableRng;
+    for invalid in [
+        (5, 1.0),
+        (4, f64::NAN),
+        (4, f64::INFINITY),
+        (4, f64::NEG_INFINITY),
+        (4, -1.0),
+    ] {
+        let mut rng = rand_chacha::ChaCha8Rng::from_seed([14; 32]);
+        let evaluator = SequenceEvaluator::new(vec![(3, 42.0), invalid]);
+        let clock = SequenceClock::new(vec![
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(10),
+        ]);
+        let result =
+            run_strength_search_with_clock(&mut rng, &clock, &evaluator, 10, 4, false).await;
+        assert!(matches!(
+            result,
+            Err(GenerationError::StrengthEvaluationError(_))
+        ));
+        assert_eq!(evaluator.call_count(), 2);
+    }
+}
+
+struct LimitedStream(usize);
+impl ByteStream for LimitedStream {
+    fn fill_next_block(&mut self) -> Result<()> {
+        Err(GenerationError::RngFailure("injected failure".into()))
+    }
+    fn remaining_bytes(&self) -> &[u8] {
+        &[0; 256][..self.0.min(256)]
+    }
+    fn consume(&mut self, n: usize) {
+        self.0 -= n;
+    }
+}
+
+#[tokio::test]
+async fn rng_failure_clears_partial_work_and_discards_the_best() -> Result<()> {
+    let mut sampler = StreamingIndexSampler::new(LimitedStream(8));
+    let mut workspace = Workspace::new(15)?;
+    let req = vec![vec!['a'], vec!['b']];
+    let result = workspace.assemble(
+        &mut sampler,
+        15,
+        &Selection::Shuffle(&['a', 'b'], &req),
+        None,
+    );
+    assert!(matches!(result, Err(GenerationError::RngFailure(_))));
+    assert!(workspace.chars.is_empty() && workspace.text.is_empty());
+
+    let mut sampler = StreamingIndexSampler::new(LimitedStream(8));
+    let mut workspace = Workspace::new(1024)?;
+    let positions = budgeted_positions(&['あ', 'い', '🌊'], &[], 1024)?;
+    let result = workspace.assemble(
+        &mut sampler,
+        1024,
+        &Selection::BudgetedShuffle(&positions),
+        None,
+    );
+    assert!(matches!(result, Err(GenerationError::RngFailure(_))));
+    assert!(workspace.chars.is_empty() && workspace.text.is_empty());
+
+    let config = StrengthSearchConfig {
+        all_vec: vec!['a', 'b'],
+        req,
+        policy: None,
+        len: 15,
+        timeout_ms: 10,
+        min_score: 4,
+        strict: false,
+    };
+    // One complete attempt (15 selections, 14 swaps), then a failed second selection.
+    let mut sampler = StreamingIndexSampler::new(LimitedStream(30 * 8));
+    let evaluator = SequenceEvaluator::new(vec![(2, 32.0)]);
+    let result = produce_password_within_time_with_sampler_and_clock(
+        &mut sampler,
+        &config,
+        &evaluator,
+        &SequenceClock::new(vec![Duration::ZERO]),
+        &mut SearchStatus::default(),
+    )
+    .await;
+    assert!(matches!(result, Err(GenerationError::RngFailure(_))));
+    assert_eq!(evaluator.call_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn workspace_reuses_capacity_for_multibyte_characters() -> Result<()> {
+    let mut workspace = Workspace::new(15)?;
+    let buffers = (workspace.chars.as_ptr(), workspace.text.as_ptr());
+    for _ in 0..2 {
+        let mut sampler = StreamingIndexSampler::new(LimitedStream(256));
+        assert!(workspace.assemble(
+            &mut sampler,
+            15,
+            &Selection::Shuffle(&['🌊'], &[vec!['🔥']]),
+            None
+        )?);
+        assert!(workspace.chars.is_empty());
+        assert_eq!(workspace.text.len(), 60);
+        assert_eq!(buffers, (workspace.chars.as_ptr(), workspace.text.as_ptr()));
+        workspace.text.zeroize();
+    }
+    assert!(validate_charset_feasibility(&['界', '🌊'], &[], 1024).is_err());
+    Ok(())
+}
+
+#[test]
+fn rejection_sampling_stops_on_an_unusable_stream() {
+    struct Stuck;
+    impl ByteStream for Stuck {
+        fn fill_next_block(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn remaining_bytes(&self) -> &[u8] {
+            &[u8::MAX; 8]
+        }
+        fn consume(&mut self, _: usize) {}
+    }
+    assert!(matches!(
+        StreamingIndexSampler::new(Stuck).next_index(3),
+        Err(GenerationError::GenerationFailed)
+    ));
 }

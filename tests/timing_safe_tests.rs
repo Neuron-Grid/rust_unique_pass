@@ -93,3 +93,12 @@ fn test_secure_shuffle() -> TestResult<()> {
     assert_eq!(items, original);
     Ok(())
 }
+
+#[test]
+fn concatenation_bounds_the_result_by_input_and_scalar_count() {
+    assert_eq!(TimingSafeOps::constant_time_concat("🌊", "界x", 2), "🌊界");
+    assert_eq!(
+        TimingSafeOps::constant_time_concat("a", "界", usize::MAX),
+        "a界"
+    );
+}

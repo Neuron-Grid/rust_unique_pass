@@ -66,14 +66,17 @@ pub async fn get_password_length(
     );
 
     // 入力ループ - エラーハンドリングを堅牢化
-    let len = crate::core::utils::prompt_loop(ui, &prompt, parse_length_input, {
+    crate::core::utils::prompt_loop_with_fallible_handler(
+        ui,
+        &prompt,
+        parse_length_input,
+        Some(bundle),
         move |ui, _| {
             let msg = too_short_msg.clone();
-            async move { if let Err(_e) = ui.print(&msg).await {} }.boxed_local()
-        }
-    })
-    .await?;
-    Ok(len)
+            async move { ui.print(&msg).await }.boxed_local()
+        },
+    )
+    .await
 }
 
 /// # Overview

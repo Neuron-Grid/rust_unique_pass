@@ -2,6 +2,7 @@ pub mod character_set;
 pub mod generate_pass;
 pub mod password_generation;
 pub mod password_length;
+pub(crate) mod policy;
 pub mod reporting;
 
 pub use generate_pass::{

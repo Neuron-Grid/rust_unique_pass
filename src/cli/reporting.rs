@@ -12,14 +12,17 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License. */
 
-use crate::cli::{RupassArgs, StdioInterface, UserInterface, parse_args};
+use crate::AdditionalProtectionStatus;
+use crate::cli::{CliOptions, RupassArgs, StdioInterface};
 use crate::core::app_errors::GenerationError;
 use crate::core::utils::fallback_translation;
-use crate::crypto::global_rng::GlobalRngStream;
+use crate::crypto::zxcvbn_wrapper::EVALUATION_LIMIT;
+use crate::password::{generate_pass::prepare, password_generation::SearchStatus};
+use clap::Parser;
+use std::io::{self, Write};
+
 use crate::password::FlowReport;
-use crate::{
-    exit_code_for_error, generate_password_flow_with_min_score, get_global_rng, initialize_bundle,
-};
+use crate::{exit_code_for_error, get_global_rng, initialize_bundle};
 use fluent::{FluentArgs, FluentBundle, FluentResource};
 use std::process::ExitCode;
 
@@ -29,94 +32,177 @@ pub struct ReportOutput<'a> {
     pub stderr: Vec<String>,
 }
 
-/// # Overview
-/// CLI 実行フローをまとめて実行します。
+/// Run the CLI. Only the binary parser carries the additional output and policy options.
 pub async fn run_cli() -> ExitCode {
-    let args = parse_args();
-    run_cli_with_args(args).await
-}
-
-// CLI 実行フローを分割し、main からの呼び出しを単純化する
-async fn run_cli_with_args(args: RupassArgs) -> ExitCode {
-    let bundle = match init_bundle_or_exit(&args) {
-        Ok(bundle) => bundle,
-        Err(code) => return code,
+    let mut options = match CliOptions::try_parse() {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // clap can fail before it constructs the options, including on invalid UTF-8.
+            let mut json = false;
+            let mut automation = false;
+            for arg in std::env::args_os().skip(1).take_while(|v| v != "--") {
+                json |= arg == "--status-json";
+                automation |= arg == "--automation";
+            }
+            if error.use_stderr() && automation && json {
+                return finish_json(&mut io::stderr().lock(), &Status::default(), 2);
+            }
+            return if error.print().is_err() {
+                ExitCode::FAILURE
+            } else {
+                exit_code_from_i32(error.exit_code())
+            };
+        }
     };
-    let mut ui = StdioInterface::default();
-    let min_score = resolve_min_score(&args);
-    let mut rng_stream = match init_rng_stream_or_exit() {
-        Ok(stream) => stream,
-        Err(code) => return code,
+    if options.automation {
+        options.args.no_prompt = true;
+        options.args.strict = true;
+        options.args.quiet = true;
+    }
+    let args = &options.args;
+    let mut status = Status::default();
+    let (error, bundle) = match initialize_bundle(args) {
+        Ok(bundle) => (
+            run_cli_with_args(&options, &bundle, &mut status)
+                .await
+                .err(),
+            Some(bundle),
+        ),
+        Err(error) => (Some(error), None),
     };
-
-    match run_generation_flow(&mut ui, &bundle, &args, min_score, &mut rng_stream).await {
-        Ok(report) => render_report_or_exit(&mut ui, &report, &args, &bundle).await,
-        Err(e) => handle_generation_error(&e, &args, &bundle, min_score),
+    let code = error.as_ref().map_or(0, exit_code_for_error);
+    if options.status_json {
+        return finish_json(&mut io::stderr().lock(), &status, code);
     }
-}
-
-// バンドル初期化の共通化
-fn init_bundle_or_exit(
-    args: &RupassArgs,
-) -> std::result::Result<FluentBundle<FluentResource>, ExitCode> {
-    match initialize_bundle(args) {
-        Ok(bundle) => Ok(bundle),
-        Err(e) => {
-            eprintln!("{e}");
-            Err(exit_code_from_i32(exit_code_for_error(&e)))
+    if let Some(error) = error {
+        let message = match bundle {
+            Some(bundle) => format_generation_error(&error, args, &bundle, args.min_score),
+            None => error.to_string(),
+        };
+        if write_line(&mut io::stderr().lock(), &message).is_err() {
+            return ExitCode::FAILURE;
         }
     }
-}
-
-// グローバルRNGストリームの初期化
-fn init_rng_stream_or_exit() -> std::result::Result<GlobalRngStream, ExitCode> {
-    match get_global_rng() {
-        Ok(rng) => Ok(rng.stream()),
-        Err(e) => {
-            eprintln!("{e}");
-            Err(exit_code_from_i32(exit_code_for_error(&e)))
-        }
-    }
-}
-
-// 生成処理の呼び出しを分離
-async fn run_generation_flow(
-    ui: &mut dyn UserInterface,
-    bundle: &FluentBundle<FluentResource>,
-    args: &RupassArgs,
-    min_score: u8,
-    rng_stream: &mut impl crate::crypto::global_rng::ByteStream,
-) -> Result<FlowReport, GenerationError> {
-    generate_password_flow_with_min_score(ui, bundle, args, min_score, rng_stream).await
-}
-
-// レポート出力のエラーハンドリングを共通化
-async fn render_report_or_exit(
-    ui: &mut dyn UserInterface,
-    report: &FlowReport,
-    args: &RupassArgs,
-    bundle: &FluentBundle<FluentResource>,
-) -> ExitCode {
-    match render_report(ui, report, args, bundle).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("{e}");
-            exit_code_from_i32(exit_code_for_error(&e))
-        }
-    }
-}
-
-// 生成失敗時のメッセージ整形と終了コードを集約
-fn handle_generation_error(
-    err: &GenerationError,
-    args: &RupassArgs,
-    bundle: &FluentBundle<FluentResource>,
-    min_score: u8,
-) -> ExitCode {
-    let code = exit_code_for_error(err);
-    let err_msg = format_generation_error(err, args, bundle, min_score);
-    eprintln!("{err_msg}");
     exit_code_from_i32(code)
+}
+
+#[derive(Default)]
+struct Status {
+    search: SearchStatus,
+    total: Option<usize>,
+    reached: Option<bool>,
+    locked: Option<bool>,
+}
+
+fn finish_json(writer: &mut impl Write, status: &Status, code: i32) -> ExitCode {
+    // Only fixed enum literals, booleans and unsigned numbers enter this record.
+    fn field(value: Option<impl std::fmt::Display>) -> String {
+        value.map_or_else(|| "null".into(), |v| v.to_string())
+    }
+    let dump = match status.search.dump {
+        None => "null",
+        Some(AdditionalProtectionStatus::Applied) => r#""applied""#,
+        Some(AdditionalProtectionStatus::Unsupported) => r#""unsupported""#,
+        Some(AdditionalProtectionStatus::Failed) => r#""failed""#,
+    };
+    let evaluated = status
+        .search
+        .score
+        .and(status.total)
+        .map(|n| n.min(EVALUATION_LIMIT));
+    let line = format!(
+        r#"{{"success":{},"score":{},"reached_target":{},"evaluated_chars":{},"total_chars":{},"memory_locked":{},"dump_protection":{},"exit_code":{}}}"#,
+        code == 0,
+        field(status.search.score),
+        field(status.reached),
+        field(evaluated),
+        field(status.total),
+        field(status.locked),
+        dump,
+        code
+    );
+    if write_line(writer, &line).is_err() {
+        ExitCode::FAILURE
+    } else {
+        exit_code_from_i32(code)
+    }
+}
+
+async fn run_cli_with_args(
+    options: &CliOptions,
+    bundle: &FluentBundle<FluentResource>,
+    status: &mut Status,
+) -> crate::Result<()> {
+    let args = &options.args;
+    #[cfg(unix)]
+    let mut dedicated = options
+        .output_fd
+        .map(super::output_fd::duplicate_output)
+        .transpose()?;
+    let mut ui = StdioInterface::for_prompts();
+    let config = prepare(
+        &mut ui,
+        bundle,
+        args,
+        resolve_min_score(args),
+        &options.policy,
+    )
+    .await?;
+    status.total = args.password_length;
+    if options.require_no_dump && !cfg!(target_os = "linux") {
+        status.search.dump = Some(AdditionalProtectionStatus::Unsupported);
+        return Err(GenerationError::GenerationFailed);
+    }
+
+    let report = config
+        .generate(
+            bundle,
+            args,
+            None,
+            &mut get_global_rng()?.stream(),
+            &mut status.search,
+        )
+        .await;
+    status.reached = status.search.score.map(|score| score >= args.min_score);
+    let report = report?;
+    let protection = report.password.protection_status();
+    status.locked = Some(protection.is_locked());
+    status.search.dump = Some(protection.additional_protection_status());
+    if !protection.is_locked()
+        || (options.require_no_dump
+            && status.search.dump != Some(AdditionalProtectionStatus::Applied))
+    {
+        return Err(GenerationError::GenerationFailed);
+    }
+    #[cfg(unix)]
+    if let Some(fd) = dedicated.as_mut() {
+        let secret = report
+            .password
+            .try_as_str()
+            .map_err(|_| GenerationError::GenerationFailed)?;
+        return Ok(write_line(fd, secret)?);
+    }
+    let ReportOutput {
+        stdout: lines,
+        stderr: warnings,
+    } = build_report_output(&report, args, bundle)?;
+    {
+        let mut stdout = io::stdout().lock();
+        for line in lines {
+            write_line(&mut stdout, line)?;
+        }
+    }
+    drop(report);
+    for warning in warnings {
+        write_line(&mut io::stderr().lock(), &warning)?;
+    }
+    Ok(())
+}
+
+fn write_line(writer: &mut impl Write, message: &str) -> io::Result<()> {
+    writer.write_all(message.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }
 
 /// # Overview
@@ -165,110 +251,60 @@ pub fn build_report_output<'a>(
 }
 
 /// # Overview
-/// 生成結果レポートを標準出力/標準エラーに書き出します。
-async fn render_report(
-    ui: &mut dyn UserInterface,
-    report: &FlowReport,
-    args: &RupassArgs,
-    bundle: &FluentBundle<FluentResource>,
-) -> crate::core::app_errors::Result<()> {
-    let output = build_report_output(report, args, bundle)?;
-    for line in output.stdout {
-        ui.print(line).await?;
-    }
-    for warning in output.stderr {
-        eprintln!("{warning}");
-    }
-    Ok(())
-}
-
-/// CLI 向けエラーメッセージの種別
-enum UserFacingError {
-    StrictTargetUnmet {
-        min_score: u8,
-        timeout_ms: u64,
-        quiet: bool,
-    },
-    NoCharacterSet,
-    InvalidCharset(String),
-    Other(String),
-}
-
-impl UserFacingError {
-    fn from_generation_error(err: &GenerationError, args: &RupassArgs, min_score: u8) -> Self {
-        match err {
-            GenerationError::StrictTargetUnmet => UserFacingError::StrictTargetUnmet {
-                min_score,
-                timeout_ms: args.timeout_ms,
-                quiet: args.quiet,
-            },
-            GenerationError::NoCharacterSet => UserFacingError::NoCharacterSet,
-            GenerationError::InvalidCharset(detail) => {
-                UserFacingError::InvalidCharset(detail.clone())
-            }
-            _ => UserFacingError::Other(err.to_string()),
-        }
-    }
-
-    fn to_message(&self, bundle: &FluentBundle<FluentResource>) -> String {
-        match self {
-            UserFacingError::StrictTargetUnmet {
-                min_score,
-                timeout_ms,
-                quiet,
-            } => {
-                let default_msg = format!(
-                    "Error: Could not reach target score {} within {} ms.",
-                    min_score, timeout_ms
-                );
-                if *quiet {
-                    return default_msg;
-                }
-                let mut eargs = FluentArgs::new();
-                eargs.set("targetScore", *min_score as i64);
-                eargs.set("budgetMs", *timeout_ms as i64);
-                fallback_translation(
-                    bundle,
-                    "error_target_unmet_strict",
-                    &default_msg,
-                    Some(&eargs),
-                )
-            }
-            UserFacingError::NoCharacterSet => fallback_translation(
-                bundle,
-                "error_no_charset_selected",
-                "Error: No character set selected.",
-                None,
-            ),
-            UserFacingError::InvalidCharset(detail) => {
-                let default_msg = format!(
-                    "Error: The selected character set cannot produce a password of the requested length within the byte-length limit ({}).",
-                    detail
-                );
-                let mut eargs = FluentArgs::new();
-                eargs.set("detail", detail.as_str());
-                fallback_translation(
-                    bundle,
-                    "error_infeasible_charset",
-                    &default_msg,
-                    Some(&eargs),
-                )
-            }
-            UserFacingError::Other(msg) => msg.clone(),
-        }
-    }
-}
-
-/// # Overview
-/// 生成エラーを CLI 向けメッセージに変換します。
+/// 生成エラーを CLI 向けメッセージに変換します。外部エラーの詳細は表示しません。
 pub fn format_generation_error(
     err: &GenerationError,
     args: &RupassArgs,
     bundle: &FluentBundle<FluentResource>,
     min_score: u8,
 ) -> String {
-    let user_error = UserFacingError::from_generation_error(err, args, min_score);
-    user_error.to_message(bundle)
+    let (key, fallback) = match err {
+        GenerationError::StrictTargetUnmet => {
+            let timeout_ms = args.timeout_ms;
+            let default_msg =
+                format!("Error: Could not reach target score {min_score} within {timeout_ms} ms.");
+            let mut eargs = FluentArgs::new();
+            eargs.set("targetScore", min_score as i64);
+            eargs.set("budgetMs", timeout_ms as i64);
+            return fallback_translation(
+                bundle,
+                "error_target_unmet_strict",
+                &default_msg,
+                Some(&eargs),
+            );
+        }
+        GenerationError::NoCharacterSet => (
+            "error_no_charset_selected",
+            "Error: No character set selected.",
+        ),
+        GenerationError::InvalidCharset(_) => {
+            ("error_invalid_charset", "Invalid character set or policy.")
+        }
+        GenerationError::InvalidLength => ("error_password_too_short", "Invalid password length"),
+        GenerationError::InvalidTimeout => ("error_invalid_timeout", "Invalid timeout value"),
+        GenerationError::InvalidInput => (
+            "error_invalid_request",
+            "Interaction cancelled or invalid input.",
+        ),
+        GenerationError::UnsupportedLanguage
+        | GenerationError::TranslationMissing(_)
+        | GenerationError::ResourceParseError => {
+            ("error_bundle_load", "Could not load translation package.")
+        }
+        GenerationError::EntropyError(_) => (
+            "error_entropy",
+            "Failed to gather entropy from the operating system.",
+        ),
+        GenerationError::StrengthEvaluationError(_) => (
+            "error_strength_evaluation",
+            "Password strength evaluation failed.",
+        ),
+        GenerationError::RngFailure(_) => ("error_rng", "Random generation failed."),
+        GenerationError::InputFailure(_) => ("error_user_input", "Failed to read input."),
+        GenerationError::IoError(_) => ("error_io", "Input/output failed."),
+        GenerationError::GenerationFailed => ("error_generation", "Password generation failed"),
+    };
+    fallback_translation(bundle, key, fallback, None)
 }
 
 // 本番経路では、常にCLI引数の値を使用する。

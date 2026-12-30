@@ -41,6 +41,22 @@ pub fn fallback_translation(
     crate::core::i18n::get_translation(bundle, key, args).unwrap_or_else(|_| fallback.to_owned())
 }
 
+fn input_retry_message(
+    bundle: Option<&FluentBundle<FluentResource>>,
+    attempt: usize,
+    max_attempts: usize,
+) -> String {
+    let fallback = format!("Failed to read input (attempt {attempt}/{max_attempts}).");
+    if let Some(bundle) = bundle {
+        let mut args = FluentArgs::new();
+        args.set("attempt", attempt as i64);
+        args.set("maxAttempts", max_attempts as i64);
+        fallback_translation(bundle, "error_input_retry", &fallback, Some(&args))
+    } else {
+        fallback
+    }
+}
+
 /// # Overview
 /// ユーザーからの有効な入力を繰り返しプロンプト表示して取得するための非同期ループ。
 /// 入力は指定されたパース関数によって検証され、無効な場合はエラーハンドラが実行されます。
@@ -77,6 +93,29 @@ where
     H: for<'a> FnMut(&'a mut dyn UserInterface, &'a E) -> LocalBoxFuture<'a, ()>,
     E: fmt::Display + 'static,
 {
+    prompt_loop_with_fallible_handler(ui, prompt, parse_fn, None, move |ui, error| {
+        let future = on_err(ui, error);
+        async move {
+            future.await;
+            Ok(())
+        }
+        .boxed_local()
+    })
+    .await
+}
+
+pub(crate) async fn prompt_loop_with_fallible_handler<T, E, F, H>(
+    ui: &mut dyn UserInterface,
+    prompt: &str,
+    parse_fn: F,
+    bundle: Option<&FluentBundle<FluentResource>>,
+    mut on_err: H,
+) -> Result<T>
+where
+    F: Fn(&str) -> std::result::Result<T, E>,
+    H: for<'a> FnMut(&'a mut dyn UserInterface, &'a E) -> LocalBoxFuture<'a, Result<()>>,
+    E: fmt::Display + 'static,
+{
     // 入出力の連続失敗に対するガード値。
     const MAX_INPUT_FAILURES: usize = 10;
     // parse の連続失敗に対するガード値。`UserInterface` 実装が EOF 等で
@@ -92,9 +131,10 @@ where
             }
             Err(e) => {
                 state.register_input_failure();
-                let retry_msg = state.retry_message(MAX_INPUT_FAILURES, &e);
+                let retry_msg =
+                    input_retry_message(bundle, state.input_failures, MAX_INPUT_FAILURES);
 
-                if let Err(_e) = ui.print(&retry_msg).await {}
+                ui.print(&retry_msg).await?;
 
                 if state.input_reached_limit(MAX_INPUT_FAILURES) {
                     return Err(state.input_failure_error(MAX_INPUT_FAILURES, &e));
@@ -106,7 +146,7 @@ where
         match parse_fn(&input) {
             Ok(v) => break Ok(v),
             Err(e) => {
-                on_err(ui, &e).await;
+                on_err(ui, &e).await?;
                 state.register_parse_failure();
                 if state.parse_reached_limit(MAX_PARSE_FAILURES) {
                     return Err(state.parse_failure_error(MAX_PARSE_FAILURES, &e));
@@ -148,13 +188,6 @@ impl PromptState {
 
     fn parse_reached_limit(&self, max_limit: usize) -> bool {
         self.parse_failures >= max_limit
-    }
-
-    fn retry_message(&self, max_limit: usize, err: &dyn fmt::Display) -> String {
-        format!(
-            "Failed to read input (attempt {}/{max_limit}): {err}",
-            self.input_failures
-        )
     }
 
     fn input_failure_error(&self, max_limit: usize, err: &dyn fmt::Display) -> GenerationError {
@@ -202,18 +235,17 @@ pub async fn ask_user_yes_no(
         None,
     );
 
-    let ans = prompt_loop(ui, message, parse_yes_no_input, {
+    prompt_loop_with_fallible_handler(
+        ui,
+        message,
+        parse_yes_no_input,
+        Some(bundle),
         move |ui, _error| {
             let msg = invalid_msg.clone();
-            async move {
-                ui.print(&msg).await.ok();
-            }
-            .boxed_local()
-        }
-    })
-    .await?;
-
-    Ok(ans)
+            async move { ui.print(&msg).await }.boxed_local()
+        },
+    )
+    .await
 }
 
 /// # Overview

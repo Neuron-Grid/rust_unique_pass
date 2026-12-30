@@ -1,41 +1,153 @@
 default:
-  image: "rust:latest"
-  before_script:
-    - echo "Start execution of before_script"
-    - rustup self update
-    - rustup update stable
+  image: "rust:1.101.0"
 
 stages:
   - test
   - deploy
 
-variables:
-  CARGO_REGISTRY_TOKEN: $CARTIS_API_KEY
-
 test-job:
   stage: test
   script:
-    - echo "Start execution of test-job"
-    - cargo check
-    - cargo test
-    - cargo publish --dry-run
-    # 依存関係の脆弱性スキャン（本番依存も含む）
-    - cargo install cargo-audit --locked
+    - sh ci/test-verify-release-ref.sh
+    - python3 -B ci/test_github_mirror.py
+    - cargo fmt --all -- --check
+    - cargo check --locked --all-targets
+    - cargo check --locked --all-targets --all-features
+    - cargo clippy --locked --all-targets -- -D warnings
+    - cargo clippy --locked --all-targets --all-features -- -D warnings
+    - cargo test --locked
+    - cargo test --locked --release
+    - cargo test --locked --doc
+    - cargo test --locked --all-features
+    - cargo build --locked --release
+    - |
+      if LC_ALL=C grep -aFq -e "${CI_PROJECT_DIR:?}/" -e "${HOME:?}/" \
+          -e "${CARGO_HOME:-$HOME/.cargo}/" -e "${RUSTUP_HOME:-$HOME/.rustup}/" \
+          "target/release/rupass" "target/release/librust_unique_pass.rlib"; then
+        echo "Local build path found in a release artifact" >&2
+        exit 1
+      else
+        test "$?" -eq 1
+      fi
+    - cargo publish --locked --dry-run
+  allow_failure: false
+  rules:
+    - when: always
+
+cargo-audit:
+  stage: test
+  script:
+    - cargo install cargo-audit --version 0.23.0 --locked
     - cargo audit --deny warnings
   allow_failure: false
   rules:
     - when: always
 
+cargo-deny:
+  stage: test
+  script:
+    - cargo install cargo-deny --version 0.22.3 --locked
+    - cargo deny check
+  allow_failure: false
+  rules:
+    - when: always
+
+release-ref-check:
+  stage: test
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - sh ci/verify-release-ref.sh
+  allow_failure: false
+  rules:
+    - if: '$CI_SERVER_HOST == "gitlab.com" && $CI_PROJECT_PATH == "neuron-grid/rust_unique_pass" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/'
+      when: on_success
+    - when: never
+
+windows-tests:
+  inherit:
+    default: false
+  stage: test
+  tags: [saas-windows-medium-amd64]
+  when: manual
+  allow_failure: true
+  script:
+    - |
+      $ErrorActionPreference = 'Stop'
+      if ($env:OS -ne 'Windows_NT' -or !$PSVersionTable.PSVersion) { throw 'Windows PowerShell runner required' }
+      $installer = Join-Path $env:TEMP 'rustup-init.exe'
+      Invoke-WebRequest -UseBasicParsing -Uri 'https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-pc-windows-msvc/rustup-init.exe' -OutFile $installer
+      if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '86478e53f769379d7f0ebfa7c9aa97cb76ca92233f79aa2cc0dbee2efaac73c7') { throw 'rustup checksum mismatch' }
+      & $installer -y --no-modify-path --profile minimal --default-toolchain 1.101.0
+      if ($LASTEXITCODE -ne 0) { throw 'rustup installation failed' }
+      $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+      cargo +1.101.0 test --locked
+      if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
+      $testName = 'crypto::secure_memory::pages::windows_tests::virtual_unlock_reports_an_already_unlocked_range'
+      $result = cargo +1.101.0 test --locked --release --lib -- --exact $testName --format pretty
+      if ($LASTEXITCODE -ne 0 -or $result -notcontains "test $testName ... ok") { throw 'VirtualUnlock test missing or failed' }
+      Write-Output "Passed $testName (release)"
+
+fuzz-smoke:
+  stage: test
+  when: manual
+  allow_failure: true
+  script:
+    - cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+    - cargo build --manifest-path fuzz/Cargo.toml --locked
+    - rustup toolchain install nightly-2026-12-01 --profile minimal --no-self-update
+    - cargo install cargo-fuzz --version 0.13.2 --locked
+    - sh ci/fuzz-smoke.sh
+
+github-mirror:
+  stage: deploy
+  resource_group: github-mirror
+  environment:
+    name: github-mirror
+    action: access
+  variables:
+    GIT_STRATEGY: clone
+    GIT_SUBMODULE_STRATEGY: none
+  needs:
+    - job: test-job
+      artifacts: false
+    - job: cargo-audit
+      artifacts: false
+    - job: cargo-deny
+      artifacts: false
+  script:
+    - python3 -I ci/github_mirror.py
+  allow_failure: false
+  rules:
+    - if: '$CI_SERVER_HOST == "gitlab.com" && $CI_PROJECT_PATH == "neuron-grid/rust_unique_pass" && $CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG == null && ($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web")'
+      when: on_success
+    - when: never
+
 deploy-job:
   stage: deploy
+  environment:
+    name: crates-io-publish
+  resource_group: crates-io-publish
+  variables:
+    GIT_DEPTH: "0"
+    CARGO_REGISTRY_TOKEN: $CARTIS_API_KEY
   needs:
-    - test-job
+    - job: test-job
+      artifacts: false
+    - job: cargo-audit
+      artifacts: false
+    - job: cargo-deny
+      artifacts: false
+    - job: release-ref-check
+      artifacts: false
   script:
-    - echo "Start execution of deploy-job"
-    - cargo build --release
-    - cargo publish --token $CARGO_REGISTRY_TOKEN
+    - test -n "$CARGO_REGISTRY_TOKEN"
+    - env -u CARGO_REGISTRY_TOKEN -u CARTIS_API_KEY sh ci/verify-release-ref.sh
+    - env -u CARGO_REGISTRY_TOKEN -u CARTIS_API_KEY cargo build --locked --release
+    - env -u CARGO_REGISTRY_TOKEN -u CARTIS_API_KEY sh ci/verify-release-ref.sh
+    - cargo publish --locked
+  allow_failure: false
   rules:
-    # タグが付与された場合のみ実行
-    - if: '$CI_COMMIT_TAG'
-      when: on_success
+    - if: '$CI_SERVER_HOST == "gitlab.com" && $CI_PROJECT_PATH == "neuron-grid/rust_unique_pass" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/'
+      when: manual
     - when: never
