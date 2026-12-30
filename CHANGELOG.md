@@ -4,9 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.12.0]
+
 ### Breaking
 - In the published 0.11.0 crate, `FlowReport.password` has type
-  `Zeroizing<String>`. This unreleased change replaces it with `SecureString`.
+  `Zeroizing<String>`. Version 0.12.0 replaces it with `SecureString`.
   Previously `report.password.as_str()` returned `&str`. Handle the
   `Option<&str>` returned by `SecureString::as_str()` or use
   `report.password.try_as_str()?` to propagate the UTF-8 error. This is a source-level API
