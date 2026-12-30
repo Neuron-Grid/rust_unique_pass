@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_GENERATION_ATTEMPTS: usize = 500_000;
+const YIELD_INTERVAL: usize = 32;
 pub(crate) const MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub(crate) const MIN_TIMEOUT_MS: u64 = 10;
 pub(crate) const MAX_SCORE: u8 = 4;
@@ -332,23 +333,24 @@ impl Workspace {
 }
 
 impl StrengthSearchConfig {
-    pub(super) fn search(
+    pub(super) async fn search(
         &self,
         rng: &mut impl ByteStream,
         evaluator: &dyn PasswordStrengthEvaluator,
         status: &mut SearchStatus,
     ) -> Result<GenerationOutcome> {
-        produce_password_within_time_sync_with_sampler_and_clock(
+        produce_password_within_time_with_sampler_and_clock(
             &mut StreamingIndexSampler::new(rng),
             self,
             evaluator,
             &SystemClock::new(),
             status,
         )
+        .await
     }
 }
 
-fn produce_password_within_time_sync_with_sampler_and_clock<S: ByteStream, C: Clock>(
+async fn produce_password_within_time_with_sampler_and_clock<S: ByteStream, C: Clock>(
     sampler: &mut StreamingIndexSampler<S>,
     config: &StrengthSearchConfig,
     evaluator: &dyn PasswordStrengthEvaluator,
@@ -366,6 +368,7 @@ fn produce_password_within_time_sync_with_sampler_and_clock<S: ByteStream, C: Cl
     };
     let mut best: Option<(Zeroizing<String>, CandidateScore)> = None;
     let mut first = true;
+    let mut batch = 0;
 
     // Always allow one attempt. No subsequent evaluation begins after the budget check fails.
     while first || clock.now() < deadline {
@@ -391,6 +394,11 @@ fn produce_password_within_time_sync_with_sampler_and_clock<S: ByteStream, C: Cl
         workspace.text.zeroize();
         if clock.now() >= deadline {
             break;
+        }
+        batch += 1;
+        if batch == YIELD_INTERVAL {
+            batch = 0;
+            tokio::task::yield_now().await;
         }
     }
 
@@ -446,13 +454,16 @@ pub async fn produce_secure_password(
     };
     let mut sampler = StreamingIndexSampler::new(rng);
     let mut workspace = Workspace::new(len)?;
-    for _ in 0..MAX_GENERATION_ATTEMPTS {
+    for attempt in 1..=MAX_GENERATION_ATTEMPTS {
         if workspace.assemble(&mut sampler, len, &selection, None)?
             && evaluate_candidate(&workspace.text, &ZxcvbnEvaluator)?.score == MAX_SCORE
         {
             return Ok(workspace.text);
         }
         workspace.text.zeroize();
+        if attempt % YIELD_INTERVAL == 0 {
+            tokio::task::yield_now().await;
+        }
     }
     Err(GenerationError::GenerationFailed)
 }

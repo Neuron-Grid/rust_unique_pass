@@ -20,6 +20,40 @@ fn run(args: &[&str], input: &[u8]) -> Output {
     child.wait_with_output().expect("rupass should finish")
 }
 
+#[cfg(unix)]
+fn run_with_output_fd(args: &[&str]) -> (Output, Vec<u8>) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+
+    let (mut reader, writer) = UnixStream::pair().expect("socket pair should be created");
+    let writer_fd = writer.as_raw_fd();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rupass"));
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: dup2 is async-signal-safe and changes only child descriptor 99.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(writer_fd, 99) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().expect("rupass should start");
+    drop(writer);
+
+    let mut dedicated_output = Vec::new();
+    reader
+        .read_to_end(&mut dedicated_output)
+        .expect("dedicated output should be readable");
+    let output = child.wait_with_output().expect("rupass should finish");
+    (output, dedicated_output)
+}
+
 const BASE: &[&str] = &["-p", "15", "--all", "--min-score", "0"];
 const AUTO: &[&str] = &["--automation", "--status-json"];
 const WEAK: &[&str] = &[
@@ -415,6 +449,87 @@ fn automation_rejects_options_outside_automation_and_never_outputs_failed_candid
     assert!(quiet.stdout.len() == 16 && quiet.stderr.is_empty());
 }
 
+#[test]
+fn strict_target_failure_uses_selected_language_in_every_text_mode() {
+    for (language, expected) in [
+        ("eng", "Could not reach target score"),
+        ("jpn", "目標スコア"),
+        ("deu", "Zielwert"),
+    ] {
+        for mode in [
+            &[][..],
+            &["--quiet"][..],
+            &["--porcelain"][..],
+            &["--automation"][..],
+        ] {
+            let output = run(
+                &[
+                    WEAK,
+                    &["--language", language, "--strict", "--no-prompt"],
+                    mode,
+                ]
+                .concat(),
+                b"",
+            );
+            assert_eq!(output.status.code(), Some(3));
+            assert!(output.stdout.is_empty());
+            let diagnostic = std::str::from_utf8(&output.stderr).expect("UTF-8 diagnostic");
+            assert!(diagnostic.contains(expected));
+            assert_eq!(diagnostic.lines().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn strict_target_status_json_has_only_the_machine_readable_line() {
+    for language in ["eng", "jpn", "deu"] {
+        let output = run(
+            &[
+                WEAK,
+                &["--language", language, "--automation", "--status-json"],
+            ]
+            .concat(),
+            b"",
+        );
+        assert!(output.stdout.is_empty());
+        let json = status(&output, 3);
+        assert!(json.contains("\"reached_target\":false"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_target_failure_never_writes_a_candidate_to_output_fd() {
+    for (language, expected) in [
+        ("eng", "Could not reach target score"),
+        ("jpn", "目標スコア"),
+        ("deu", "Zielwert"),
+    ] {
+        for status_json in [false, true] {
+            let mut args = vec!["--automation"];
+            args.extend_from_slice(WEAK);
+            args.extend(["--language", language, "--output-fd", "99"]);
+            if status_json {
+                args.push("--status-json");
+            }
+            let (output, dedicated_output) = run_with_output_fd(&args);
+            assert_eq!(output.status.code(), Some(3));
+            assert!(output.stdout.is_empty());
+            assert!(dedicated_output.is_empty());
+            if status_json {
+                let json = status(&output, 3);
+                assert!(json.contains("\"reached_target\":false"));
+            } else {
+                assert!(
+                    std::str::from_utf8(&output.stderr)
+                        .expect("UTF-8 diagnostic")
+                        .contains(expected)
+                );
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn output_fd_rejects_standard_descriptors_and_invalid_descriptors() {
@@ -480,38 +595,8 @@ fn require_no_dump_accepts_applied_dump_exclusion() {
 #[cfg(unix)]
 #[test]
 fn output_fd_writes_only_to_the_requested_pipe() {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixStream;
-    use std::os::unix::process::CommandExt;
-
-    let (mut reader, writer) = UnixStream::pair().expect("socket pair should be created");
-    let writer_fd = writer.as_raw_fd();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rupass"));
-    command
-        .args(AUTO)
-        .args(BASE)
-        .args(["--output-fd", "99"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: the closure only calls `dup2` on a live descriptor owned by the
-    // parent. `dup2` is async-signal-safe and changes only the child descriptor.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::dup2(writer_fd, 99) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = command.spawn().expect("rupass should start");
-    drop(writer);
-
-    let mut secret_output = Vec::new();
-    reader
-        .read_to_end(&mut secret_output)
-        .expect("dedicated output should be readable");
-    let output = child.wait_with_output().expect("rupass should finish");
+    let (output, secret_output) =
+        run_with_output_fd(&[AUTO, BASE, &["--output-fd", "99"]].concat());
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stdout.is_empty());
     assert_eq!(

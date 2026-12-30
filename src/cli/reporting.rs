@@ -154,13 +154,15 @@ async fn run_cli_with_args(
         return Err(GenerationError::GenerationFailed);
     }
 
-    let report = config.generate(
-        bundle,
-        args,
-        None,
-        &mut get_global_rng()?.stream(),
-        &mut status.search,
-    );
+    let report = config
+        .generate(
+            bundle,
+            args,
+            None,
+            &mut get_global_rng()?.stream(),
+            &mut status.search,
+        )
+        .await;
     status.reached = status.search.score.map(|score| score >= args.min_score);
     let report = report?;
     let protection = report.password.protection_status();
@@ -261,9 +263,6 @@ pub fn format_generation_error(
             let timeout_ms = args.timeout_ms;
             let default_msg =
                 format!("Error: Could not reach target score {min_score} within {timeout_ms} ms.");
-            if args.quiet {
-                return default_msg;
-            }
             let mut eargs = FluentArgs::new();
             eargs.set("targetScore", min_score as i64);
             eargs.set("budgetMs", timeout_ms as i64);

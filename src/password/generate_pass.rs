@@ -88,13 +88,15 @@ pub async fn generate_password_flow_with_evaluator(
     rng: &mut impl ByteStream,
 ) -> Result<FlowReport> {
     let config = prepare(ui, bundle, args, args.min_score, &PolicyArgs::default()).await?;
-    config.generate(
-        bundle,
-        args,
-        Some(evaluator),
-        rng,
-        &mut SearchStatus::default(),
-    )
+    config
+        .generate(
+            bundle,
+            args,
+            Some(evaluator),
+            rng,
+            &mut SearchStatus::default(),
+        )
+        .await
 }
 
 /// # Overview
@@ -111,7 +113,9 @@ pub async fn generate_password_flow_with_min_score(
     rng: &mut impl ByteStream,
 ) -> Result<FlowReport> {
     let config = prepare(ui, bundle, args, min_score, &PolicyArgs::default()).await?;
-    config.generate(bundle, args, None, rng, &mut SearchStatus::default())
+    config
+        .generate(bundle, args, None, rng, &mut SearchStatus::default())
+        .await
 }
 
 pub(crate) async fn prepare(
@@ -165,7 +169,7 @@ pub(crate) async fn prepare(
 }
 
 impl StrengthSearchConfig {
-    pub(crate) fn generate(
+    pub(crate) async fn generate(
         &self,
         bundle: &FluentBundle<FluentResource>,
         args: &RupassArgs,
@@ -178,7 +182,9 @@ impl StrengthSearchConfig {
             score,
             entropy_bits,
             reached_target,
-        } = self.search(rng, evaluator.unwrap_or(&ZxcvbnEvaluator), status)?;
+        } = self
+            .search(rng, evaluator.unwrap_or(&ZxcvbnEvaluator), status)
+            .await?;
         let range = evaluator
             .is_none()
             .then_some((self.len.min(EVALUATION_LIMIT), self.len));

@@ -75,10 +75,15 @@ fn cli_generation_errors_use_selected_language_without_external_details() {
         assert_eq!(invalid.lines().count(), 1, "{language}");
     }
     let empty = fluent::FluentBundle::new(vec![]);
-    let args = args_with_min_score(4);
+    let mut args = args_with_min_score(4);
     assert_eq!(
         format_generation_error(&GenerationError::InvalidLength, &args, &empty, 4),
         "Invalid password length"
+    );
+    args.quiet = true;
+    assert_eq!(
+        format_generation_error(&GenerationError::StrictTargetUnmet, &args, &empty, 4),
+        "Error: Could not reach target score 4 within 150 ms."
     );
 }
 

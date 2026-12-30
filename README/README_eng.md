@@ -1,11 +1,10 @@
-Language: [English](./README_eng.md) | [日本語](./README_jpn.md)
+Language: [English](https://gitlab.com/neuron-grid/rust_unique_pass/-/blob/develop/README/README_eng.md) | [日本語](https://gitlab.com/neuron-grid/rust_unique_pass/-/blob/develop/README/README_jpn.md)
 
-## Rust Unique Pass
+# Rust Unique Pass
 
 This software is designed to generate random strong passwords.<br> Users can
 customize the length of their passwords and the special characters they use.<br>
-Except for the FTL files for translation, everything is written in the Rust
-language.
+The CLI and library are written in Rust and use Fluent resources for translations.
 
 ## Install
 
@@ -89,6 +88,8 @@ is `rupass`.
 
 Public generation functions also require `timeout_ms` in 10–3,600,000 and `min_score` in 0–4. The usual path selects required and remaining characters and applies a Fisher–Yates shuffle. When a candidate could exceed the default 3072-byte limit, or minimum counts, endpoints, run limits, or an explicit byte limit are set, each character is selected from choices that leave a feasible suffix. There is no guarantee of uniformity across complete strings. Search makes at least one attempt. The time budget does not interrupt an evaluation in progress. The deprecated `produce_secure_password` also enforces the 3072-byte limit while preserving required character sets and the score-4 requirement.
 
+Both search loops yield to the executor every 32 unsuccessful attempts. Dropping the future cancels the search without leaving a worker running. A single synchronous evaluation can delay cancellation and run past the search budget.
+
 ## Security & Scope
 
 - **Threat model**: local CLI usage on a trusted machine. This project focuses on generating strong passwords; it does not protect against attackers with live process memory access or compromised OS.
@@ -112,12 +113,13 @@ Public generation functions also require `timeout_ms` in 10–3,600,000 and `min
 
 ### Memory-protection scope
 
-- SecureMemory allocates a dedicated OS-backed page region and zeroizes the full region on release. If required memory locking fails, generation fails and does not fall back to ordinary heap memory.
+- The CLI and `FlowReport.password` use a `SecureString` for the final value. `SecureMemory` locks dedicated pages and zeroizes the full region on release. If required protection fails, the CLI outputs no candidate.
+- The candidate buffers, best candidate, internal random-byte buffers and the legacy `produce_secure_password` result (`Zeroizing<String>`) are wiped on drop. These buffers have no OS locking or dump-exclusion guarantee. A caller supplying a `ByteStream` controls its own buffers.
 - Linux also requires core dump exclusion. macOS and Windows do not apply this additional dump protection. `--require-no-dump` fails as unsupported outside Linux.
 - `SecureMemory::try_unlock` unlocks memory only when the entire region is already zero. It does not erase data. Writes after unlocking do not cause automatic relocking, and the dump-exclusion state does not change. Full-region zeroization still occurs on drop.
 - These controls do not protect copies outside the region made by the OS, allocator, or zxcvbn. Complete erasure of secrets is not guaranteed.
 
-This README describes the current develop branch. The crates.io package installed by `cargo install rust_unique_pass` may not include unreleased options and changes from develop.
+This README describes the current develop branch in the [canonical GitLab repository](https://gitlab.com/neuron-grid/rust_unique_pass). The crates.io package installed by `cargo install rust_unique_pass` may not include unreleased options and changes from develop. The [changelog](https://gitlab.com/neuron-grid/rust_unique_pass/-/blob/develop/CHANGELOG.md) records unreleased changes.
 
 ## About Language Settings
 
@@ -149,12 +151,12 @@ rupass -l jpn
 ## Request for collaboration.
 
 This project is intended to be multilingual. If you would like to help with
-translation, please see [CONTRIBUTING](../CONTRIBUTING/English.md).
+translation, please see [CONTRIBUTING](https://gitlab.com/neuron-grid/rust_unique_pass/-/blob/develop/CONTRIBUTING/English.md).
 
 ## License
 
 This software is released under the `Apache License 2.0`.<br> See
-[LICENSE](../LICENSE) for details.
+[LICENSE](https://gitlab.com/neuron-grid/rust_unique_pass/-/blob/develop/LICENSE) for details.
 
 Copyright © 2023 Neuron Grid. <br> Licensed under the
 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
